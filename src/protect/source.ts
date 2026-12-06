@@ -1,0 +1,213 @@
+import { ProtectAuthError, ProtectAuthorizationError, ProtectClient } from 'unifi-protect'
+import type { Camera, ConnectOptions, ConnectionState } from 'unifi-protect'
+import type { Config } from '../config.ts'
+import { errorMessage } from '../errors.ts'
+import { createGatedAgent } from './gated-dispatcher.ts'
+import { LoginGate, LoginRefusedError } from './login-gate.ts'
+import { SerialQueue } from './queue.ts'
+import { ProtectUnavailableError, silentLog } from './types.ts'
+import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectState, ProtectStatus, ProtectUpdate } from './types.ts'
+
+export type { Bootstrap, CameraInfo, ProtectSource, ProtectStatus, ProtectUpdate } from './types.ts'
+
+/** UniFi OS serves camera RTSPS on 7441 (SRTP-secured when `enableSrtp` is set). */
+const RTSPS_PORT = 7441
+
+export interface UnifiProtectSourceOptions {
+  protect: Config['protect']
+  gate: LoginGate
+  queue?: SerialQueue
+  log?: Log
+  /** Test seam: replaces `ProtectClient.connect`. */
+  connect?: (opts: ConnectOptions) => Promise<ProtectClient>
+}
+
+/**
+ * The only module that touches `unifi-protect` (B2). Logins are gated (see login-gate.ts) and REST traffic is
+ * serialised: our own calls through `queue`, the library's internal calls (refresh, relogin) through the
+ * single-connection dispatcher.
+ */
+export class UnifiProtectSource implements ProtectSource {
+  readonly #opts: UnifiProtectSourceOptions
+  readonly #queue: SerialQueue
+  readonly #log: Log
+  readonly #statusListeners = new Set<(status: ProtectStatus) => void>()
+  readonly #updateListeners = new Set<(update: ProtectUpdate) => void>()
+  readonly #abort = new AbortController()
+  #client: ProtectClient | undefined
+  #state: ProtectState = 'connecting'
+
+  constructor(opts: UnifiProtectSourceOptions) {
+    this.#opts = opts
+    this.#queue = opts.queue ?? new SerialQueue()
+    this.#log = opts.log ?? silentLog
+  }
+
+  status(): ProtectStatus {
+    if (this.#state === 'cooldown') {
+      const gate = this.#opts.gate.status()
+      if (gate.allowed) return { state: 'connecting', cooldownSeconds: 0 }
+      return { state: 'cooldown', cooldownSeconds: gate.retryAfterSeconds }
+    }
+    return { state: this.#state, cooldownSeconds: 0 }
+  }
+
+  onStatus(cb: (status: ProtectStatus) => void): () => void {
+    this.#statusListeners.add(cb)
+    return () => this.#statusListeners.delete(cb)
+  }
+
+  onUpdate(cb: (update: ProtectUpdate) => void): () => void {
+    this.#updateListeners.add(cb)
+    return () => this.#updateListeners.delete(cb)
+  }
+
+  async bootstrap(): Promise<Bootstrap> {
+    const client = await this.#queue.run(() => this.#ensureClient())
+    return { cameras: client.cameras.map(toCameraInfo) }
+  }
+
+  async rtspUrl(cameraId: string, channelId: number): Promise<string> {
+    const camera = this.#camera(cameraId)
+    const channel = camera.config.channels.find((c) => c.id === channelId)
+    if (!channel) throw new Error(`camera ${camera.name} has no channel ${channelId}`)
+
+    if (!channel.isRtspEnabled) {
+      this.#log.info(`${camera.name}: enabling RTSP on channel ${channelId} (needs a Protect role that can edit cameras)`)
+      const channels = camera.config.channels.map((c) => ({ ...c, ...(c.id === channelId && { isRtspEnabled: true }) }))
+      await this.#queue.run(() => camera.update({ channels }))
+    }
+    const host = this.#opts.protect.host.replace(/:\d+$/, '')
+    return `rtsps://${host}:${RTSPS_PORT}/${channel.rtspAlias}?enableSrtp`
+  }
+
+  async snapshot(cameraId: string, width: number, height: number): Promise<Buffer> {
+    const camera = this.#camera(cameraId)
+    return this.#queue.run(() => camera.snapshot({ width, height }))
+  }
+
+  async close(): Promise<void> {
+    this.#abort.abort()
+    const client = this.#client
+    this.#client = undefined
+    if (client) await client[Symbol.asyncDispose]()
+  }
+
+  #camera(cameraId: string): Camera {
+    const camera = this.#client?.camera(cameraId)
+    if (!camera) throw new ProtectUnavailableError(this.status(), `camera ${cameraId} is not available (${this.status().state})`)
+    return camera
+  }
+
+  async #ensureClient(): Promise<ProtectClient> {
+    if (this.#client) return this.#client
+
+    // Cheap pre-check so a refused gate never even builds a client; the dispatcher enforces it again on the wire.
+    const gate = this.#opts.gate.status()
+    if (!gate.allowed && gate.reason !== 'in_flight') {
+      this.#setState('cooldown')
+      throw new ProtectUnavailableError({ state: 'cooldown', cooldownSeconds: gate.retryAfterSeconds })
+    }
+
+    this.#setState('connecting')
+    const { protect, gate: loginGate } = this.#opts
+    const connect = this.#opts.connect ?? ((o: ConnectOptions) => ProtectClient.connect(o))
+    try {
+      const client = await connect({
+        host: protect.host,
+        username: protect.username,
+        password: protect.password,
+        verifyTls: protect.verifyTls,
+        dispatcher: createGatedAgent(loginGate, { rejectUnauthorized: protect.verifyTls }),
+        log: this.#log,
+        signal: this.#abort.signal,
+      })
+      this.#client = client
+      this.#setState('ok')
+      this.#watch(client)
+      return client
+    } catch (err) {
+      const status = this.#classify(err)
+      this.#setState(status.state)
+      this.#log.warn(`could not connect to UniFi Protect: ${errorMessage(err)}`)
+      throw new ProtectUnavailableError(status)
+    }
+  }
+
+  #classify(err: unknown): ProtectStatus {
+    // Walk the cause chain: the dispatcher's refusal surfaces wrapped in the library's request error.
+    for (let e: unknown = err, depth = 0; e instanceof Error && depth < 5; e = e.cause, depth++) {
+      if (e instanceof LoginRefusedError) return { state: 'cooldown', cooldownSeconds: e.retryAfterSeconds }
+      if (e instanceof ProtectAuthError || e instanceof ProtectAuthorizationError) return { state: 'auth_failed', cooldownSeconds: 0 }
+    }
+    return { state: 'unreachable', cooldownSeconds: 0 }
+  }
+
+  #setState(state: ProtectState): void {
+    if (this.#state === state) return
+    this.#state = state
+    const status = this.status()
+    for (const cb of this.#statusListeners) cb(status)
+  }
+
+  /** Mirror connection health and camera config changes out of the client until close(). */
+  #watch(client: ProtectClient): void {
+    const signal = this.#abort.signal
+    void (async () => {
+      try {
+        for await (const transition of client.connection.observe({ signal })) this.#setState(fromConnection(transition.to))
+      } catch (err) {
+        if (!signal.aborted) this.#log.warn(`connection watcher stopped: ${errorMessage(err)}`)
+      }
+    })()
+
+    for (const camera of client.cameras) {
+      void (async () => {
+        let last = JSON.stringify(toCameraInfo(camera))
+        try {
+          for await (const current of camera.observe({ signal })) {
+            const info = toCameraInfo(current)
+            const serialised = JSON.stringify(info)
+            if (serialised === last) continue
+            last = serialised
+            for (const cb of this.#updateListeners) cb({ kind: 'camera', camera: info })
+          }
+        } catch (err) {
+          if (!signal.aborted) this.#log.warn(`${camera.name}: update watcher stopped: ${errorMessage(err)}`)
+        }
+      })()
+    }
+  }
+}
+
+function fromConnection(state: ConnectionState): ProtectState {
+  switch (state) {
+    case 'healthy':
+      return 'ok'
+    default:
+      return 'unreachable' // degraded / reconnecting / lost / throttled: the library is probing; accessories show No Response meanwhile
+  }
+}
+
+export function toCameraInfo(camera: Camera): CameraInfo {
+  const c = camera.config
+  return {
+    id: camera.id,
+    mac: c.mac,
+    name: camera.name,
+    model: c.marketName ?? c.type ?? 'Camera',
+    firmware: c.firmwareVersion ?? 'unknown',
+    isOnline: camera.isOnline,
+    videoCodec: c.videoCodec,
+    hasSpeaker: c.hasSpeaker,
+    channels: c.channels.map((ch) => ({
+      id: ch.id,
+      width: ch.width,
+      height: ch.height,
+      fps: ch.fps,
+      bitrate: ch.bitrate,
+      isRtspEnabled: ch.isRtspEnabled,
+      rtspAlias: ch.rtspAlias,
+    })),
+  }
+}

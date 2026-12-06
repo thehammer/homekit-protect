@@ -1,0 +1,110 @@
+import { readFileSync } from 'node:fs'
+import { z } from 'zod'
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ConfigError'
+  }
+}
+
+export interface FileConfig {
+  /** Camera names (case-insensitive), MACs or Protect ids to expose. Absent or empty = expose everything. */
+  enabledDevices?: string[]
+  /** Per-camera overrides, keyed by camera name. */
+  cameras: Record<string, { hidden?: boolean; maxWidth?: number; forceTranscode?: boolean }>
+  /** B6: hard cap on concurrent libx264 transcodes. */
+  maxTranscodes: number
+}
+
+export interface Config {
+  protect: { host: string; username: string; password: string; verifyTls: boolean }
+  homekit: { pin: string; username: string; port: number; bind?: string }
+  healthPort: number
+  dataDir: string
+  file: FileConfig
+}
+
+const portSchema = z.coerce.number().int().min(0).max(65535) // 0 = let the OS pick (tests)
+
+const envSchema = z.object({
+  PROTECT_HOST: z.string().min(1, 'is required'),
+  HOMEKIT_PROTECT_USERNAME: z.string().min(1, 'is required'),
+  HOMEKIT_PROTECT_PASSWORD: z.string().min(1, 'is required'),
+  // UniFi OS uses a self-signed certificate on the LAN. Set true only if PROTECT_HOST is a name the certificate covers.
+  PROTECT_VERIFY_TLS: z.enum(['true', 'false']).default('false'),
+  HOMEKIT_PIN: z.string().regex(/^\d{3}-\d{2}-\d{3}$/, 'must look like 031-45-154 (XXX-XX-XXX, digits only)'),
+  HOMEKIT_USERNAME: z
+    .string()
+    .regex(/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/, 'must be a MAC-style id like 0E:4A:B5:00:00:01'),
+  HOMEKIT_PORT: portSchema.default(51830),
+  HOMEKIT_BIND: z.string().min(1).optional(),
+  HEALTH_PORT: z.coerce.number().int().min(0).max(65535).default(5057),
+  DATA_DIR: z.string().min(1).default('/data'),
+})
+
+const fileSchema = z.object({
+  enabledDevices: z.array(z.string()).optional(),
+  cameras: z
+    .record(
+      z.string(),
+      z.object({
+        hidden: z.boolean().optional(),
+        maxWidth: z.number().int().positive().optional(),
+        forceTranscode: z.boolean().optional(),
+      }),
+    )
+    .default({}),
+  maxTranscodes: z.number().int().min(0).default(2),
+})
+
+function describe(error: z.ZodError, prefix: string): string {
+  return error.issues.map((i) => `${prefix}${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')
+}
+
+export function loadConfig(env: Record<string, string | undefined>, file?: unknown): Config {
+  // Empty strings in .env mean "unset" (the .env.example ships placeholders like `HOMEKIT_BIND=`).
+  const cleaned = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== ''))
+  const parsedEnv = envSchema.safeParse(cleaned)
+  if (!parsedEnv.success) {
+    throw new ConfigError(`Invalid environment: ${describe(parsedEnv.error, '')}`)
+  }
+  const parsedFile = fileSchema.safeParse(file ?? {})
+  if (!parsedFile.success) {
+    throw new ConfigError(`Invalid homekit-protect.json: ${describe(parsedFile.error, '')}`)
+  }
+  const e = parsedEnv.data
+  const f = parsedFile.data
+  return {
+    protect: { host: e.PROTECT_HOST, username: e.HOMEKIT_PROTECT_USERNAME, password: e.HOMEKIT_PROTECT_PASSWORD, verifyTls: e.PROTECT_VERIFY_TLS === 'true' },
+    homekit: {
+      pin: e.HOMEKIT_PIN,
+      username: e.HOMEKIT_USERNAME.toUpperCase(),
+      port: e.HOMEKIT_PORT,
+      ...(e.HOMEKIT_BIND !== undefined && { bind: e.HOMEKIT_BIND }),
+    },
+    healthPort: e.HEALTH_PORT,
+    dataDir: e.DATA_DIR,
+    file: {
+      ...(f.enabledDevices !== undefined && { enabledDevices: f.enabledDevices }),
+      cameras: f.cameras,
+      maxTranscodes: f.maxTranscodes,
+    },
+  }
+}
+
+/** Reads the optional JSON config file. A missing file is fine; a malformed one is a ConfigError. */
+export function readConfigFile(path: string): unknown {
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw err
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (err) {
+    throw new ConfigError(`${path} is not valid JSON: ${(err as Error).message}`)
+  }
+}

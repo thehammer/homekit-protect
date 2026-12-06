@@ -1,0 +1,24 @@
+{
+  "name": "@maisie/homekit-protect",
+  "version": "0.1.0",
+  "description": "Native HomeKit bridge for UniFi Protect (Node 22, own container)",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.20" },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test \"src/__tests__/*.node-test.ts\"",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@homebridge/hap-nodejs": "2.3.1",
+    "ffmpeg-for-homebridge": "2.2.2",
+    "undici": "8.14.0",
+    "unifi-protect": "5.7.2",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
