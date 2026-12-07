@@ -3,12 +3,15 @@ import { join } from 'node:path'
 import { Accessory, Bridge, Categories, Characteristic, HAPStorage, MDNSAdvertiser, Service, uuid } from '@homebridge/hap-nodejs'
 import type { Config } from '../config.ts'
 import { PortAllocator } from '../media/ports.ts'
+import type { UdpSocketLike } from '../media/talkback.ts'
 import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import { TranscodeBudget } from '../media/stream-delegate.ts'
 import { SnapshotCache } from '../protect/snapshot-cache.ts'
 import { silentLog } from '../protect/types.ts'
 import type {
   CameraInfo,
+  ChimeInfo,
+  DoorbellMessage,
   LiveviewInfo,
   Log,
   ProtectSource,
@@ -17,6 +20,7 @@ import type {
   SensorInfo,
 } from '../protect/types.ts'
 import { CameraAccessory } from './camera-accessory.ts'
+import { ChimeAccessory } from './chime-accessory.ts'
 import { LiveviewAccessories } from './liveview-accessories.ts'
 import { MotionSwitchStore } from './motion-switch-store.ts'
 import { SensorAccessory } from './sensor-accessory.ts'
@@ -35,10 +39,16 @@ export interface ProtectBridge {
   knownSensors(): SensorInfo[]
   /** Replaces the known liveview list and reconciles scene accessories (security system, switches) with it. */
   syncLiveviews(liveviews: LiveviewInfo[]): void
-  /** Applies one realtime update: device changes reconcile accessories, motion/smart/tamper reach the sensors. */
+  /** Replaces the known chime list and reconciles chime accessories with it. */
+  syncChimes(chimes: ChimeInfo[]): void
+  /** The LCD messages Protect offers; every doorbell gets one switch per message. */
+  setDoorbellMessages(messages: DoorbellMessage[]): void
+  /** Applies one realtime update: device changes reconcile accessories, motion/smart/tamper reach the sensors, a ring the doorbell. */
   applyUpdate(update: ProtectUpdate): void
   /** Every camera the bridge was told about, exposed or not. */
   knownCameras(): CameraInfo[]
+  knownChimes(): ChimeInfo[]
+  chimeAccessories(): Accessory[]
   setStatus(status: ProtectStatus): void
   publish(): Promise<void>
   unpublish(): Promise<void>
@@ -56,6 +66,8 @@ export interface ProtectBridgeDeps {
   source: ProtectSource
   runner: FfmpegRunner
   publish?: PublishFn
+  /** Test seam for the UDP socket two-way audio listens on. */
+  createUdpSocket?: () => UdpSocketLike
   log?: Log
 }
 
@@ -92,9 +104,12 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
   const motionSwitchStore = new MotionSwitchStore(join(config.dataDir, 'motion-switch.json'), log)
   const cameras = new Map<string, CameraAccessory>() // keyed by MAC
   const sensors = new Map<string, SensorAccessory>() // keyed by MAC
+  const chimes = new Map<string, ChimeAccessory>() // keyed by MAC
   let known: CameraInfo[] = []
   let knownSensorList: SensorInfo[] = []
   let knownLiveviews: LiveviewInfo[] = []
+  let knownChimes: ChimeInfo[] = []
+  let messages: DoorbellMessage[] = []
   let protectFault = false // the app mirrors source.status() into setStatus() before publishing
 
   const exposed = (camera: CameraInfo): boolean => {
@@ -130,6 +145,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
         occupancyTimeoutMs: config.file.occupancyTimeoutSeconds * 1000,
       },
       log,
+      ...(deps.createUdpSocket && { createUdpSocket: deps.createUdpSocket }),
       options: {
         ...(override?.maxWidth !== undefined && { maxWidth: override.maxWidth }),
         ...(override?.forceTranscode !== undefined && { forceTranscode: override.forceTranscode }),
@@ -159,6 +175,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       }
       const camera = newAccessory(info)
       camera.setProtectFault(protectFault)
+      camera.setDoorbellMessages(messages)
       cameras.set(mac, camera)
       bridge.addBridgedAccessory(camera.accessory)
       log.info(`exposing camera "${info.name}" (${info.model}, ${info.mac})`)
@@ -200,6 +217,31 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     }
   }
 
+  const reconcileChimes = (): void => {
+    const wanted = new Map(knownChimes.map((c) => [c.mac.toUpperCase(), c]))
+
+    for (const [mac, info] of wanted) {
+      const existing = chimes.get(mac)
+      if (existing) {
+        existing.update(info)
+        continue
+      }
+      const chime = new ChimeAccessory(info, { source, log })
+      chime.setProtectFault(protectFault)
+      chimes.set(mac, chime)
+      bridge.addBridgedAccessory(chime.accessory)
+      log.info(`exposing chime "${info.name}" (${info.model}, ${info.mac})`)
+    }
+
+    for (const [mac, chime] of [...chimes]) {
+      if (wanted.has(mac)) continue
+      chime.dispose()
+      bridge.removeBridgedAccessory(chime.accessory)
+      chimes.delete(mac)
+      log.info(`removed chime "${chime.info.name}"`)
+    }
+  }
+
   const protectBridge: ProtectBridge = {
     bridge,
 
@@ -222,6 +264,16 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       scenes.sync(knownLiveviews)
     },
 
+    syncChimes(list) {
+      knownChimes = [...list]
+      reconcileChimes()
+    },
+
+    setDoorbellMessages(list) {
+      messages = [...list]
+      for (const camera of cameras.values()) camera.setDoorbellMessages(messages)
+    },
+
     applyUpdate(update) {
       switch (update.kind) {
         case 'sensor':
@@ -233,6 +285,15 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
         case 'liveviews':
           knownLiveviews = [...update.liveviews]
           return scenes.sync(knownLiveviews)
+        case 'chime':
+          knownChimes = knownChimes.map((c) => (c.id === update.chime.id ? update.chime : c))
+          return reconcileChimes()
+        case 'chimeAdded':
+          knownChimes = [...knownChimes.filter((c) => c.id !== update.chime.id), update.chime]
+          return reconcileChimes()
+        case 'chimeRemoved':
+          knownChimes = knownChimes.filter((c) => c.id !== update.chimeId)
+          return reconcileChimes()
         case 'camera':
           known = known.map((c) => (c.id === update.camera.id ? update.camera : c))
           return reconcile()
@@ -259,11 +320,20 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       return [...known]
     },
 
+    knownChimes() {
+      return [...knownChimes]
+    },
+
+    chimeAccessories() {
+      return [...chimes.values()].map((c) => c.accessory)
+    },
+
     setStatus(status) {
       protectFault = status.state !== 'ok'
       for (const camera of cameras.values()) camera.setProtectFault(protectFault)
       for (const sensor of sensors.values()) sensor.setProtectFault(protectFault)
       scenes.setProtectFault(protectFault)
+      for (const chime of chimes.values()) chime.setProtectFault(protectFault)
     },
 
     async publish() {
@@ -274,6 +344,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     async unpublish() {
       for (const camera of cameras.values()) camera.dispose()
       for (const sensor of sensors.values()) sensor.dispose()
+      for (const chime of chimes.values()) chime.dispose()
       await bridge.unpublish()
     },
 

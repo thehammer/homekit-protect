@@ -1,5 +1,5 @@
 import { ProtectAuthError, ProtectAuthorizationError, ProtectClient } from 'unifi-protect'
-import type { Camera, ConnectOptions, ConnectionState, ProtectNvrLiveviewConfig, Sensor } from 'unifi-protect'
+import type { Camera, Chime, ConnectOptions, ConnectionState, ProtectNvrLiveviewConfig, Sensor } from 'unifi-protect'
 import type { Config } from '../config.ts'
 import { errorMessage } from '../errors.ts'
 import { createGatedAgent } from './gated-dispatcher.ts'
@@ -10,6 +10,8 @@ import { ProtectUnavailableError, RECORDING_MODES, silentLog } from './types.ts'
 import type {
   Bootstrap,
   CameraInfo,
+  ChimeInfo,
+  DoorbellMessage,
   LiveviewInfo,
   Log,
   ProtectSource,
@@ -18,6 +20,7 @@ import type {
   ProtectUpdate,
   RecordingMode,
   SensorInfo,
+  TalkbackChannel,
 } from './types.ts'
 
 export type { Bootstrap, CameraInfo, ProtectSource, ProtectStatus, ProtectUpdate } from './types.ts'
@@ -80,6 +83,8 @@ export class UnifiProtectSource implements ProtectSource {
       cameras: client.cameras.map(toCameraInfo),
       sensors: client.sensors.map(toSensorInfo),
       liveviews: client.liveviews.map(toLiveviewInfo),
+      chimes: client.chimes.map(toChimeInfo),
+      doorbellMessages: (client.nvr.config.doorbellSettings?.allMessages ?? []).map((m) => ({ type: m.type, text: m.text })),
     }
   }
 
@@ -117,6 +122,35 @@ export class UnifiProtectSource implements ProtectSource {
     await this.#queue.run(() => camera.update({ ledSettings: { isEnabled: enabled } }))
   }
 
+  async setLcdMessage(cameraId: string, message: DoorbellMessage | null): Promise<void> {
+    const camera = this.#camera(cameraId)
+    // Clearing sends an empty message object: the doorbell goes back to its default screen.
+    const lcdMessage = message ? { type: message.type, text: message.text, resetAt: null } : {}
+    await this.#queue.run(() => camera.update({ lcdMessage }))
+  }
+
+  async setChimeVolume(chimeId: string, volume: number): Promise<void> {
+    const chime = this.#chime(chimeId)
+    // Protect plays a doorbell's ring at the per-camera ring setting, so the volume is written to both places.
+    const ringSettings = chime.config.ringSettings.map((r) => ({ ...r, volume }))
+    await this.#queue.run(() => chime.update({ volume, ringSettings }))
+  }
+
+  async playChime(chimeId: string, sound: 'speaker' | 'buzzer'): Promise<void> {
+    const chime = this.#chime(chimeId)
+    await this.#queue.run(() => (sound === 'buzzer' ? chime.playBuzzer() : chime.playSpeaker()))
+  }
+
+  async openTalkback(cameraId: string): Promise<TalkbackChannel> {
+    const camera = this.#camera(cameraId)
+    const session = await this.#queue.run(() => camera.talkback({ audio: 'aac', signal: this.#abort.signal }))
+    return {
+      samplingRate: session.samplingRate,
+      send: (source) => session.send(source),
+      close: () => session.close(),
+    }
+  }
+
   async close(): Promise<void> {
     this.#abort.abort()
     const client = this.#client
@@ -128,6 +162,12 @@ export class UnifiProtectSource implements ProtectSource {
     const camera = this.#client?.camera(cameraId)
     if (!camera) throw new ProtectUnavailableError(this.status(), `camera ${cameraId} is not available (${this.status().state})`)
     return camera
+  }
+
+  #chime(chimeId: string): Chime {
+    const chime = this.#client?.chime(chimeId)
+    if (!chime) throw new ProtectUnavailableError(this.status(), `chime ${chimeId} is not available (${this.status().state})`)
+    return chime
   }
 
   async #ensureClient(): Promise<ProtectClient> {
@@ -204,6 +244,10 @@ export class UnifiProtectSource implements ProtectSource {
         return sensor ? toSensorInfo(sensor) : undefined
       },
       liveviews: () => client.liveviews.map(toLiveviewInfo),
+      chime: (id) => {
+        const chime = client.chime(id)
+        return chime ? toChimeInfo(chime) : undefined
+      },
       log: this.#log,
     })
     void (async () => {
@@ -255,6 +299,8 @@ export function toCameraInfo(camera: Camera): CameraInfo {
     isOnline: camera.isOnline,
     videoCodec: c.videoCodec,
     hasSpeaker: c.hasSpeaker,
+    isDoorbell: c.featureFlags.isDoorbell === true,
+    lcdMessage: c.lcdMessage?.type ? { type: c.lcdMessage.type, text: c.lcdMessage.text ?? '' } : null,
     smartDetectTypes: [...(c.featureFlags.smartDetectTypes ?? [])],
     hasTamperDetection: c.featureFlags.hasTamperDetection === true,
     hasLuxCheck: c.featureFlags.hasLuxCheck === true,
@@ -302,4 +348,17 @@ function toRecordingMode(mode: string | undefined): RecordingMode {
 export function toLiveviewInfo(liveview: ProtectNvrLiveviewConfig): LiveviewInfo {
   const cameraIds = [...new Set(liveview.slots.flatMap((slot) => slot.cameras))]
   return { id: liveview.id, name: liveview.name, cameraIds }
+}
+
+export function toChimeInfo(chime: Chime): ChimeInfo {
+  const c = chime.config
+  return {
+    id: chime.id,
+    mac: c.mac,
+    name: chime.name,
+    model: c.marketName ?? c.type ?? 'Chime',
+    firmware: c.firmwareVersion ?? 'unknown',
+    isOnline: chime.isOnline,
+    volume: c.volume,
+  }
 }

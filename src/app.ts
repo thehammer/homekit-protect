@@ -7,8 +7,9 @@ import type { ProtectBridge, PublishFn } from './hap/bridge.ts'
 import { createHealthServer } from './health.ts'
 import type { HealthReport } from './health.ts'
 import type { FfmpegRunner } from './media/ffmpeg-runner.ts'
+import type { UdpSocketLike } from './media/talkback.ts'
 import { ProtectUnavailableError, silentLog } from './protect/types.ts'
-import type { CameraInfo, LiveviewInfo, Log, ProtectSource, ProtectStatus, SensorInfo } from './protect/types.ts'
+import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectStatus } from './protect/types.ts'
 
 export interface App {
   report(): HealthReport
@@ -25,6 +26,8 @@ export interface AppDeps {
   log?: Log
   /** Fixed delay between bootstrap retries. By default the delay follows the failure (cooldown, bad credentials, ...). */
   retryDelayMs?: number
+  /** Test seam for the UDP socket two-way audio listens on. */
+  createUdpSocket?: () => UdpSocketLike
 }
 
 const CAMERA_CACHE = 'cameras.json'
@@ -45,6 +48,7 @@ export async function startApp(deps: AppDeps): Promise<App> {
     source,
     runner: deps.runner,
     log,
+    ...(deps.createUdpSocket && { createUdpSocket: deps.createUdpSocket }),
     ...(deps.publish !== undefined && { publish: deps.publish }),
   })
 
@@ -54,10 +58,9 @@ export async function startApp(deps: AppDeps): Promise<App> {
   let stopped = false
   let retryTimer: NodeJS.Timeout | undefined
   let known: CameraInfo[] = []
-  let knownSensors: SensorInfo[] = []
-  let knownLiveviews: LiveviewInfo[] = []
+  let knownBootstrap: Bootstrap = emptyBootstrap()
 
-  const persist = (): void => writeCache(cachePath, { cameras: known, sensors: knownSensors, liveviews: knownLiveviews }, log)
+  const persist = (): void => writeCache(cachePath, knownBootstrap, log)
 
   const setStatus = (next: ProtectStatus): void => {
     status = next
@@ -83,14 +86,22 @@ export async function startApp(deps: AppDeps): Promise<App> {
   const unsubscribeStatus = source.onStatus((next) => setStatus(next))
   const unsubscribeUpdates = source.onUpdate((update) => {
     bridge.applyUpdate(update)
-    if (update.kind === 'camera' || update.kind === 'cameraAdded' || update.kind === 'cameraRemoved') {
+    if (
+      update.kind === 'camera' ||
+      update.kind === 'cameraAdded' ||
+      update.kind === 'cameraRemoved' ||
+      update.kind === 'chime' ||
+      update.kind === 'chimeAdded' ||
+      update.kind === 'chimeRemoved'
+    ) {
       known = bridge.knownCameras()
+      knownBootstrap = { ...knownBootstrap, cameras: known, chimes: bridge.knownChimes() }
       persist()
     } else if (update.kind === 'sensor' || update.kind === 'sensorRemoved') {
-      knownSensors = bridge.knownSensors()
+      knownBootstrap = { ...knownBootstrap, sensors: bridge.knownSensors() }
       persist()
     } else if (update.kind === 'liveviews') {
-      knownLiveviews = bridge.knownLiveviews()
+      knownBootstrap = { ...knownBootstrap, liveviews: bridge.knownLiveviews() }
       persist()
     }
   })
@@ -132,40 +143,39 @@ export async function startApp(deps: AppDeps): Promise<App> {
     setStatus(failure)
     log.warn(`UniFi Protect unavailable (${failure.state}${failure.cooldownSeconds ? `, ${failure.cooldownSeconds}s` : ''})`)
 
-    if (!published && known.length === 0 && knownSensors.length === 0) {
+    if (!published && known.length === 0 && (knownBootstrap.sensors ?? []).length === 0) {
       // Restarted while Protect is down: show the cameras we knew as "No Response" instead of letting Home drop them.
-      ;({ cameras: known, sensors: knownSensors, liveviews: knownLiveviews } = readCache(cachePath))
-      if (known.length > 0 || knownSensors.length > 0) {
-        bridge.syncCameras(known)
-        bridge.syncSensors(knownSensors)
-        bridge.syncLiveviews(knownLiveviews)
+      const cached = readCache(cachePath)
+      known = cached.cameras
+      if (known.length > 0 || (cached.sensors ?? []).length > 0 || (cached.chimes ?? []).length > 0) {
+        applyBootstrap(cached)
         await ensurePublished()
       }
     }
     scheduleRetry(failure)
   }
 
+  function applyBootstrap(result: Bootstrap): void {
+    knownBootstrap = result
+    bridge.setDoorbellMessages(result.doorbellMessages ?? []) // before the cameras, so a new doorbell is built with its switches
+    bridge.syncCameras(result.cameras)
+    bridge.syncSensors(result.sensors ?? [])
+    bridge.syncLiveviews(result.liveviews ?? [])
+    bridge.syncChimes(result.chimes ?? [])
+  }
+
   async function attempt(): Promise<void> {
     if (stopped) return
-    let cameras: CameraInfo[]
-    let sensors: SensorInfo[]
-    let liveviews: LiveviewInfo[]
+    let result: Bootstrap
     try {
-      const bootstrap = await source.bootstrap()
-      cameras = bootstrap.cameras
-      sensors = bootstrap.sensors ?? []
-      liveviews = bootstrap.liveviews ?? []
+      result = await source.bootstrap()
     } catch (err) {
       await handleUnavailable(err)
       return
     }
-    known = cameras
-    knownSensors = sensors
-    knownLiveviews = liveviews
+    known = result.cameras
     setStatus({ state: 'ok', cooldownSeconds: 0 })
-    bridge.syncCameras(known)
-    bridge.syncSensors(knownSensors)
-    bridge.syncLiveviews(knownLiveviews)
+    applyBootstrap(result)
     persist()
     await ensurePublished() // a failed publish is a local problem (port in use, ...), not Protect trouble: let it surface
   }
@@ -188,34 +198,53 @@ export async function startApp(deps: AppDeps): Promise<App> {
   }
 }
 
-interface CacheContents {
-  cameras: CameraInfo[]
-  sensors: SensorInfo[]
-  liveviews: LiveviewInfo[]
+function emptyBootstrap(): Bootstrap {
+  return { cameras: [], sensors: [], liveviews: [], chimes: [], doorbellMessages: [] }
 }
 
-function writeCache(path: string, contents: CacheContents, log: Log): void {
+function writeCache(path: string, bootstrap: Bootstrap, log: Log): void {
   try {
     mkdirSync(join(path, '..'), { recursive: true })
-    writeFileSync(path, JSON.stringify(contents))
+    writeFileSync(path, JSON.stringify(bootstrap))
   } catch (err) {
     log.warn(`could not write camera cache ${path}: ${errorMessage(err)}`)
   }
 }
 
-function readCache(path: string): CacheContents {
+function readCache(path: string): Bootstrap {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { cameras?: unknown; sensors?: unknown; liveviews?: unknown }
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+      cameras?: unknown
+      sensors?: unknown
+      liveviews?: unknown
+      chimes?: unknown
+      doorbellMessages?: unknown
+    }
     // Caches written by earlier wedges lack newer fields: default them rather than dropping the camera.
     const cameras = Array.isArray(parsed.cameras)
       ? (parsed.cameras as Partial<CameraInfo>[]).map(
-          (c) => ({ smartDetectTypes: [], hasTamperDetection: false, hasLuxCheck: false, recordingMode: 'never', statusLightEnabled: false, ...c }) as CameraInfo,
+          (c) =>
+            ({
+              smartDetectTypes: [],
+              hasTamperDetection: false,
+              hasLuxCheck: false,
+              recordingMode: 'never',
+              statusLightEnabled: false,
+              isDoorbell: false,
+              lcdMessage: null,
+              ...c,
+            }) as CameraInfo,
         )
       : []
-    const sensors = Array.isArray(parsed.sensors) ? (parsed.sensors as SensorInfo[]) : []
-    const liveviews = Array.isArray(parsed.liveviews) ? (parsed.liveviews as LiveviewInfo[]) : []
-    return { cameras, sensors, liveviews }
+    const list = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : [])
+    return {
+      cameras,
+      sensors: list(parsed.sensors),
+      liveviews: list(parsed.liveviews),
+      chimes: list(parsed.chimes),
+      doorbellMessages: list(parsed.doorbellMessages),
+    }
   } catch {
-    return { cameras: [], sensors: [], liveviews: [] }
+    return emptyBootstrap()
   }
 }

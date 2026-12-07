@@ -14,13 +14,16 @@ import type { HealthReport } from '../health.ts'
 import type { Config } from '../config.ts'
 import {
   authFailedError,
+  chimeFixture,
   cleanupTempDirs,
   cooldownError,
+  doorbellMessageFixtures,
   frontDoorG4Doorbell,
   isServiceCommunicationFailure,
   loftG3Instant,
   g5Pro,
   makeConfig,
+  makeBootstrap,
   mockRunner,
   mockSource,
   sleep,
@@ -92,7 +95,7 @@ describe('startApp', () => {
   describe('happy path', () => {
     it('exposes the cameras, reports ok health and publishes the bridge once', async () => {
       const spy = publishSpy()
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source, publish: spy.publish })
 
       const report = app.report()
@@ -109,7 +112,7 @@ describe('startApp', () => {
     })
 
     it('serves the same report over HTTP on the health port', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) })
       const app = await launch({ source })
       assert.ok(app.healthPort > 0, 'health port 0 resolves to the bound port')
 
@@ -120,7 +123,7 @@ describe('startApp', () => {
     })
 
     it('honours the camera allowlist from the config file', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) })
       const config = makeConfig({ file: { enabledDevices: ['Loft'] } })
       const app = await launch({ source, config })
       assert.equal(app.report().accessories, 1)
@@ -128,13 +131,13 @@ describe('startApp', () => {
 
     it('writes a camera cache into the data dir', async () => {
       const config = makeConfig()
-      await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant] } }), config })
+      await launch({ source: mockSource({ bootstrap: makeBootstrap([loftG3Instant]) }), config })
       assert.ok(existsSync(join(config.dataDir, 'cameras.json')))
     })
 
     it('reports the configured HAP port', async () => {
       const config = makeConfig({ env: { HOMEKIT_PORT: '51999' } })
-      const app = await launch({ source: mockSource({ bootstrap: { cameras: [] } }), config })
+      const app = await launch({ source: mockSource({ bootstrap: makeBootstrap([]) }), config })
       assert.equal(app.report().hap.port, 51999)
     })
   })
@@ -182,7 +185,7 @@ describe('startApp', () => {
       const app = await launch({ source, publish: spy.publish })
       assert.equal(app.report().accessories, 0)
 
-      source.setBootstrap({ cameras: [loftG3Instant] })
+      source.setBootstrap(makeBootstrap([loftG3Instant]))
       await waitFor(() => app.report().accessories === 1, { what: 'cameras to appear after recovery' })
 
       assert.equal(app.report().protect.state, 'ok')
@@ -204,7 +207,7 @@ describe('startApp', () => {
 
       // First run: Protect is healthy, which leaves a cache behind.
       const firstApp = await launch({
-        source: mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } }),
+        source: mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) }),
         config,
       })
       assert.equal(firstApp.report().accessories, 2)
@@ -227,7 +230,7 @@ describe('startApp', () => {
 
     it('un-faults the cached accessories, without republishing, once Protect recovers', async () => {
       const config = makeConfig()
-      const first = await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant] } }), config })
+      const first = await launch({ source: mockSource({ bootstrap: makeBootstrap([loftG3Instant]) }), config })
       await first.stop()
 
       const spy = publishSpy()
@@ -235,7 +238,7 @@ describe('startApp', () => {
       const app = await launch({ source, config, publish: spy.publish })
       assert.equal(app.report().accessories, 1)
 
-      source.setBootstrap({ cameras: [loftG3Instant] })
+      source.setBootstrap(makeBootstrap([loftG3Instant]))
       await waitFor(() => app.report().protect.state === 'ok', { what: 'recovery' })
 
       assert.equal(app.report().accessories, 1, 'no duplicate accessory after recovery')
@@ -246,7 +249,7 @@ describe('startApp', () => {
 
   describe('while running', () => {
     it('applies a camera rename from Protect without changing the accessory identity', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       const uuid = app.bridge.cameraAccessories()[0]!.UUID
 
@@ -260,7 +263,7 @@ describe('startApp', () => {
     })
 
     it('faults the cameras when Protect goes away and clears the fault when it returns', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       const [accessory] = app.bridge.cameraAccessories()
       await assert.doesNotReject(readStreamingStatus(accessory!))
@@ -278,7 +281,7 @@ describe('startApp', () => {
     })
 
     it('only reports ok when Protect is ok', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       for (const state of ['cooldown', 'auth_failed', 'unreachable', 'connecting'] as const) {
         source.emitStatus({ state, cooldownSeconds: state === 'cooldown' ? 300 : 0 })
@@ -291,7 +294,7 @@ describe('startApp', () => {
 
   describe('realtime updates', () => {
     it('adds a camera that Protect announces while running, without a restart', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const spy = publishSpy()
       const app = await launch({ source, publish: spy.publish })
 
@@ -303,7 +306,7 @@ describe('startApp', () => {
     })
 
     it('removes a camera that Protect says is gone', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) })
       const app = await launch({ source })
       source.emitUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
       await waitFor(() => app.report().accessories === 1, { what: 'the camera to go' })
@@ -311,7 +314,7 @@ describe('startApp', () => {
     })
 
     it('reflects motion reported by Protect on the camera\'s HomeKit motion sensor', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       const [loft] = app.bridge.cameraAccessories()
       assert.equal(await motionRead(loft!), false)
@@ -321,7 +324,7 @@ describe('startApp', () => {
     })
 
     it('does not fall over on detections for cameras it has not heard of', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       assert.doesNotThrow(() => {
         source.emitUpdate({ kind: 'motion', cameraId: 'cam-nope', detected: true, at: Date.now() })
@@ -332,7 +335,7 @@ describe('startApp', () => {
 
     it('rewrites the camera cache when a camera is added', async () => {
       const config = makeConfig()
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       await launch({ source, config })
 
       source.emitUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
@@ -342,7 +345,7 @@ describe('startApp', () => {
 
     it('rewrites the camera cache when a camera is renamed', async () => {
       const config = makeConfig()
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       await launch({ source, config })
 
       source.emitUpdate({ kind: 'camera', camera: { ...loftG3Instant, name: 'Den' } })
@@ -351,7 +354,7 @@ describe('startApp', () => {
 
     it('rewrites the camera cache when a camera is removed', async () => {
       const config = makeConfig()
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) })
       await launch({ source, config })
 
       source.emitUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
@@ -361,7 +364,7 @@ describe('startApp', () => {
 
     it('keeps cameras it does not expose in the cache', async () => {
       const config = makeConfig({ file: { enabledDevices: ['Loft'] } })
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant, g5Pro]) })
       const app = await launch({ source, config })
 
       source.emitUpdate({ kind: 'camera', camera: { ...loftG3Instant, name: 'Loft' } })
@@ -373,7 +376,7 @@ describe('startApp', () => {
 
     it('does not touch the camera cache for plain detections', async () => {
       const config = makeConfig()
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       await launch({ source, config })
       const before = readFileSync(join(config.dataDir, 'cameras.json'), 'utf8')
       source.emitUpdate({ kind: 'motion', cameraId: loftG3Instant.id, detected: true, at: Date.now() })
@@ -385,8 +388,8 @@ describe('startApp', () => {
   describe('a camera cache written by an older version', () => {
     it('is still readable: the newer camera fields default to "none"', async () => {
       const config = makeConfig()
-      // W1 cache entries lack smartDetectTypes / hasTamperDetection / hasLuxCheck.
-      const { smartDetectTypes: _s, hasTamperDetection: _t, hasLuxCheck: _l, ...legacyLoft } = loftG3Instant
+      // W1 cache entries lack smartDetectTypes / hasTamperDetection / hasLuxCheck, and (pre-W3) isDoorbell / lcdMessage.
+      const { smartDetectTypes: _s, hasTamperDetection: _t, hasLuxCheck: _l, isDoorbell: _d, lcdMessage: _m, ...legacyLoft } = loftG3Instant
       mkdirSync(config.dataDir, { recursive: true })
       writeFileSync(join(config.dataDir, 'cameras.json'), JSON.stringify({ cameras: [legacyLoft] }))
 
@@ -409,7 +412,7 @@ describe('startApp', () => {
 
   describe('stop', () => {
     it('unpublishes cleanly, closes the source and the health server', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       const port = app.healthPort
       await app.stop()
@@ -430,13 +433,13 @@ describe('startApp', () => {
     })
 
     it('can be called more than once', async () => {
-      const app = await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant] } }) })
+      const app = await launch({ source: mockSource({ bootstrap: makeBootstrap([loftG3Instant]) }) })
       await app.stop()
       await assert.doesNotReject(app.stop())
     })
 
     it('does not leave a camera update handler behind', async () => {
-      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const source = mockSource({ bootstrap: makeBootstrap([loftG3Instant]) })
       const app = await launch({ source })
       await app.stop()
       assert.doesNotThrow(() => {
@@ -519,3 +522,173 @@ describe('startApp', () => {
     })
   })
 })
+
+describe('startApp: doorbells, chimes and doorbell messages (W3)', () => {
+  const messageSwitches = (accessory: Accessory) =>
+    accessory.services.filter((s) => s.UUID === Service.Switch.UUID && s.subtype?.startsWith('message:'))
+
+  const withEverything = () =>
+    mockSource({ bootstrap: makeBootstrap([frontDoorG4Doorbell, loftG3Instant], { chimes: [chimeFixture], doorbellMessages: doorbellMessageFixtures }) })
+
+  const cacheFile = (config: Config) =>
+    JSON.parse(readFileSync(join(config.dataDir, 'cameras.json'), 'utf8')) as {
+      cameras: Array<Record<string, unknown>>
+      chimes?: Array<Record<string, unknown>>
+      doorbellMessages?: Array<Record<string, unknown>>
+    }
+
+  const chimeRead = (accessory: Accessory) =>
+    accessory.getServiceById(Service.Lightbulb, 'volume')!.getCharacteristic(Characteristic.Brightness).handleGetRequest()
+
+  describe('after a successful bootstrap', () => {
+    it('exposes the chimes next to the cameras', async () => {
+      const app = await launch({ source: withEverything() })
+      assert.equal(app.bridge.cameraAccessories().length, 2)
+      assert.deepEqual(app.bridge.chimeAccessories().map((a) => a.displayName), ['Doorbell Chime'])
+    })
+
+    it('gives the doorbell its message switches and its Doorbell service', async () => {
+      const app = await launch({ source: withEverything() })
+      const door = app.bridge.cameraAccessories().find((a) => a.displayName === 'Front Door')!
+      assert.ok(door.getService(Service.Doorbell))
+      assert.equal(messageSwitches(door).length, doorbellMessageFixtures.length)
+      const loft = app.bridge.cameraAccessories().find((a) => a.displayName === 'Loft')!
+      assert.equal(messageSwitches(loft).length, 0)
+    })
+
+    it('reads a chime volume straight away', async () => {
+      const app = await launch({ source: withEverything() })
+      assert.equal(await chimeRead(app.bridge.chimeAccessories()[0]!), chimeFixture.volume)
+    })
+
+    it('counts only cameras in /health accessories', async () => {
+      const app = await launch({ source: withEverything() })
+      assert.equal(app.report().accessories, 2)
+      assert.equal((await healthOver(app)).accessories, 2)
+    })
+
+    it('routes a realtime ring to the doorbell', async () => {
+      const source = withEverything()
+      const app = await launch({ source })
+      const door = app.bridge.cameraAccessories().find((a) => a.displayName === 'Front Door')!
+      let presses = 0
+      door.getService(Service.Doorbell)!.getCharacteristic(Characteristic.ProgrammableSwitchEvent).on('change', () => presses++)
+      source.emitUpdate({ kind: 'ring', cameraId: frontDoorG4Doorbell.id, at: Date.now() })
+      assert.equal(presses, 1)
+    })
+
+    it('routes realtime chime changes to the chime accessory', async () => {
+      const source = withEverything()
+      const app = await launch({ source })
+      source.emitUpdate({ kind: 'chime', chime: { ...chimeFixture, volume: 15 } })
+      assert.equal(await chimeRead(app.bridge.chimeAccessories()[0]!), 15)
+    })
+
+    it('shows chimes as "No Response" while Protect is unreachable, and recovers with it', async () => {
+      const source = withEverything()
+      const app = await launch({ source })
+      source.emitStatus({ state: 'unreachable', cooldownSeconds: 0 })
+      await assert.rejects(chimeRead(app.bridge.chimeAccessories()[0]!), isServiceCommunicationFailure)
+      source.emitStatus({ state: 'ok', cooldownSeconds: 0 })
+      assert.equal(await chimeRead(app.bridge.chimeAccessories()[0]!), chimeFixture.volume)
+    })
+
+    it('works with a controller that has no chimes and no doorbell messages', async () => {
+      const app = await launch({ source: mockSource({ bootstrap: makeBootstrap([loftG3Instant]) }) })
+      assert.equal(app.bridge.chimeAccessories().length, 0)
+      assert.equal(app.report().accessories, 1)
+    })
+  })
+
+  describe('the on-disk cache', () => {
+    it('also stores the chimes and the doorbell messages', async () => {
+      const config = makeConfig()
+      await launch({ source: withEverything(), config })
+      const cache = cacheFile(config)
+      assert.deepEqual(cache.chimes?.map((c) => c.id), [chimeFixture.id])
+      assert.deepEqual(
+        cache.doorbellMessages?.map((m) => ({ type: m.type, text: m.text })),
+        doorbellMessageFixtures,
+      )
+      assert.equal(cache.cameras.find((c) => c.id === frontDoorG4Doorbell.id)!.isDoorbell, true)
+    })
+
+    it('rewrites the cache when a chime is renamed', async () => {
+      const config = makeConfig()
+      const source = withEverything()
+      await launch({ source, config })
+      source.emitUpdate({ kind: 'chime', chime: { ...chimeFixture, name: 'Hallway Chime' } })
+      await waitFor(() => cacheFile(config).chimes?.[0]?.name === 'Hallway Chime', { what: 'the cache to carry the new chime name' })
+    })
+
+    it('rewrites the cache when a chime is removed', async () => {
+      const config = makeConfig()
+      const source = withEverything()
+      await launch({ source, config })
+      source.emitUpdate({ kind: 'chimeRemoved', chimeId: chimeFixture.id })
+      await waitFor(() => cacheFile(config).chimes?.length === 0, { what: 'the cache to drop the chime' })
+    })
+
+    it('republishes cached cameras, chimes and doorbell messages, all faulted, when restarted while Protect is down', async () => {
+      const config = makeConfig()
+      const first = await launch({ source: withEverything(), config })
+      await first.stop()
+
+      const spy = publishSpy()
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config, publish: spy.publish })
+      assert.equal(spy.calls.length, 1)
+      assert.equal(app.report().accessories, 2)
+      assert.equal(app.bridge.chimeAccessories().length, 1)
+
+      const door = app.bridge.cameraAccessories().find((a) => a.displayName === 'Front Door')!
+      assert.ok(door.getService(Service.Doorbell), 'the cached camera is still a doorbell')
+      assert.equal(messageSwitches(door).length, doorbellMessageFixtures.length)
+
+      await assert.rejects(readStreamingStatus(door), isServiceCommunicationFailure)
+      await assert.rejects(chimeRead(app.bridge.chimeAccessories()[0]!), isServiceCommunicationFailure)
+    })
+
+    it('un-faults the cached chimes, without republishing or duplicating them, once Protect recovers', async () => {
+      const config = makeConfig()
+      const first = await launch({ source: withEverything(), config })
+      await first.stop()
+
+      const spy = publishSpy()
+      const source = mockSource({ bootstrap: unreachableError() })
+      const app = await launch({ source, config, publish: spy.publish })
+      source.setBootstrap(makeBootstrap([frontDoorG4Doorbell, loftG3Instant], { chimes: [chimeFixture], doorbellMessages: doorbellMessageFixtures }))
+      await waitFor(() => app.report().protect.state === 'ok', { what: 'recovery' })
+
+      assert.equal(app.bridge.chimeAccessories().length, 1)
+      assert.equal(spy.calls.length, 1)
+      assert.equal(await chimeRead(app.bridge.chimeAccessories()[0]!), chimeFixture.volume)
+    })
+
+    it('still loads a cache written before W3 (no chimes, no messages, cameras without isDoorbell / lcdMessage)', async () => {
+      const config = makeConfig()
+      const { isDoorbell: _d, lcdMessage: _m, ...legacyDoorbell } = frontDoorG4Doorbell
+      mkdirSync(config.dataDir, { recursive: true })
+      writeFileSync(join(config.dataDir, 'cameras.json'), JSON.stringify({ cameras: [legacyDoorbell] }))
+
+      const spy = publishSpy()
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config, publish: spy.publish })
+
+      assert.equal(spy.calls.length, 1)
+      assert.equal(app.report().accessories, 1)
+      assert.equal(app.bridge.chimeAccessories().length, 0)
+      const [camera] = app.bridge.cameraAccessories()
+      assert.equal(camera!.getService(Service.Doorbell), undefined, 'unknown doorbell-ness defaults to "not a doorbell"')
+      assert.equal(messageSwitches(camera!).length, 0)
+    })
+
+    it('ignores a cache whose chimes entry is not a list, keeping the cameras', async () => {
+      const config = makeConfig()
+      mkdirSync(config.dataDir, { recursive: true })
+      writeFileSync(join(config.dataDir, 'cameras.json'), JSON.stringify({ cameras: [loftG3Instant], chimes: 'oops', doorbellMessages: 7 }))
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config })
+      assert.equal(app.report().accessories, 1)
+      assert.equal(app.bridge.chimeAccessories().length, 0)
+    })
+  })
+})
+

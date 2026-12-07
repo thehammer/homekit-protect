@@ -106,7 +106,7 @@ describe('UnifiProtectSource realtime updates', () => {
 
     it('ignores events that are not about cameras without complaint', async () => {
       const { client, updates, log } = await connected()
-      client.push({ kind: 'doorbellRing', cameraId: loftG3Instant.id, eventId: 'e', at: AT })
+      client.push({ kind: 'buttonPressed', deviceId: 'fob1', eventId: 'e', at: AT })
       client.push({ kind: 'devicePatched', modelKey: 'sensor', id: 's1', patch: { isMotionDetected: true } })
       client.push({ kind: 'motionDetected', cameraId: loftG3Instant.id, eventId: 'e1', at: AT })
       await waitFor(() => updates.length === 1)

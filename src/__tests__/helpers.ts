@@ -32,12 +32,15 @@ import type {
   Bootstrap,
   CameraInfo,
   ChannelInfo,
+  ChimeInfo,
+  DoorbellMessage,
   Log,
   RecordingMode,
   ProtectSource,
   ProtectStatus,
   ProtectUpdate,
   SensorInfo,
+  TalkbackChannel,
 } from '../protect/types.ts'
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -141,6 +144,8 @@ export function makeCamera(overrides: Partial<CameraInfo> & Pick<CameraInfo, 'id
     isOnline: true,
     videoCodec: 'h264',
     hasSpeaker: false,
+    isDoorbell: false,
+    lcdMessage: null,
     smartDetectTypes: ['person', 'vehicle'],
     hasTamperDetection: false,
     hasLuxCheck: false,
@@ -164,6 +169,7 @@ export const loftG3Instant: CameraInfo = makeCamera({
   name: 'Loft',
   model: 'G3 Instant',
   firmware: '4.72.1',
+  hasSpeaker: true,
   channels: channels(
     [
       [1920, 1080, 4_000_000],
@@ -228,6 +234,7 @@ export const frontDoorG4Doorbell: CameraInfo = makeCamera({
   model: 'G4 Doorbell',
   firmware: '4.69.5',
   hasSpeaker: true,
+  isDoorbell: true,
   smartDetectTypes: ['person', 'vehicle', 'animal', 'package'],
   channels: channels(
     [
@@ -239,7 +246,49 @@ export const frontDoorG4Doorbell: CameraInfo = makeCamera({
   ),
 })
 
+/** A G3 Instant like Hiro's Room: has a speaker (two-way audio) but is not a doorbell. */
+export const hirosRoomG3Instant: CameraInfo = makeCamera({
+  id: 'cam-hiro',
+  mac: 'AA:BB:CC:00:00:06',
+  name: "Hiro's Room",
+  hasSpeaker: true,
+})
+
+/** A camera with no speaker (the Garage G3 Flex): HomeKit must not be offered two-way audio for it. */
+export const noSpeakerCamera: CameraInfo = garageG3Flex
+
 export const allFixtureCameras: CameraInfo[] = [loftG3Instant, g5Pro, hevcCamera, garageG3Flex]
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Chime + doorbell message fixtures
+
+export function makeChime(overrides: Partial<ChimeInfo> = {}): ChimeInfo {
+  return {
+    id: 'chime-1',
+    mac: 'AA:BB:CC:00:01:01',
+    name: 'Doorbell Chime',
+    model: 'UniFi Protect Chime',
+    firmware: '1.4.2',
+    isOnline: true,
+    volume: 50,
+    ...overrides,
+  }
+}
+
+export const chimeFixture: ChimeInfo = makeChime()
+
+export const doorbellMessageFixtures: DoorbellMessage[] = [
+  { type: 'LEAVE_PACKAGE_AT_DOOR', text: 'LEAVE PACKAGE AT DOOR' },
+  { type: 'DO_NOT_DISTURB', text: 'DO NOT DISTURB' },
+  { type: 'CUSTOM_MESSAGE', text: 'Back in 5 minutes' },
+]
+
+export function makeBootstrap(
+  cameras: CameraInfo[] = [],
+  extra: { chimes?: ChimeInfo[]; doorbellMessages?: DoorbellMessage[] } = {},
+): Bootstrap {
+  return { cameras, chimes: extra.chimes ?? [], doorbellMessages: extra.doorbellMessages ?? [] }
+}
 
 export function channelByWidth(camera: CameraInfo, width: number): ChannelInfo {
   const found = camera.channels.find((c) => c.width === width)
@@ -278,6 +327,21 @@ export interface MockSource extends ProtectSource {
   lightCalls: Array<{ cameraId: string; enabled: boolean }>
   /** Make recording-mode / status-light writes reject: a fixed error, or a function deciding per camera (undefined = succeed). */
   setWriteError(err: Error | ((cameraId: string) => Error | undefined) | undefined): void
+  /** Every setLcdMessage / setChimeVolume / playChime / openTalkback call, in order (recorded even when they then fail). */
+  lcdCalls: Array<{ cameraId: string; message: DoorbellMessage | null }>
+  chimeVolumeCalls: Array<{ chimeId: string; volume: number }>
+  chimePlayCalls: Array<{ chimeId: string; sound: 'speaker' | 'buzzer' }>
+  talkbackCalls: string[]
+  /** Every channel openTalkback() handed out, in order. */
+  talkbackChannels: MockTalkbackChannel[]
+  setLcdError(err: Error | undefined): void
+  /** Makes setChimeVolume() and playChime() reject. */
+  setChimeError(err: Error | undefined): void
+  setTalkbackError(err: Error | undefined): void
+  /** The next openTalkback() call waits on the returned deferred: resolve to let it open, reject to make it fail. */
+  holdTalkback(): Deferred<void>
+  /** The sampling rate of channels opened from now on (default 16000). */
+  setTalkbackSamplingRate(hz: number): void
   /** What the NEXT (and later) bootstrap() calls produce. An Error makes bootstrap reject. */
   setBootstrap(result: Bootstrap | Error): void
   setRtspError(err: Error | undefined): void
@@ -290,6 +354,46 @@ export interface MockSource extends ProtectSource {
   emitStatus(status: ProtectStatus): void
 }
 
+export interface MockTalkbackChannel extends TalkbackChannel {
+  /** Every chunk drained from the source passed to send(). */
+  received: Uint8Array[]
+  sendCalls: number
+  closeCalls: number
+  /** Makes the (current or next) send() reject: the Protect-side channel broke. */
+  failSend(err?: Error): void
+  /** Makes the (current or next) send() resolve before its source ends: the camera side hung up. */
+  endSend(): void
+}
+
+export function mockTalkbackChannel(samplingRate = 16000): MockTalkbackChannel {
+  const control = deferred<void>()
+  control.promise.catch(() => {}) // the race in send() observes it; this just keeps a failSend() before send() quiet
+  const channel: MockTalkbackChannel = {
+    samplingRate,
+    received: [],
+    sendCalls: 0,
+    closeCalls: 0,
+    failSend(err = new Error('talkback channel broke')) {
+      control.reject(err)
+    },
+    endSend() {
+      control.resolve()
+    },
+    send(source) {
+      channel.sendCalls++
+      const drain = (async () => {
+        for await (const chunk of source) channel.received.push(chunk)
+      })()
+      drain.catch(() => {})
+      return Promise.race([drain, control.promise])
+    },
+    async close() {
+      channel.closeCalls++
+    },
+  }
+  return channel
+}
+
 /**
  * Mirrors the real source's observable behaviour: a successful bootstrap flips status to "ok"; a
  * ProtectUnavailableError rejection flips status to the error's status. Status changes are broadcast to subscribers.
@@ -297,7 +401,7 @@ export interface MockSource extends ProtectSource {
 export function mockSource(
   opts: { bootstrap?: Bootstrap | Error; status?: ProtectStatus } = {},
 ): MockSource {
-  let bootstrapResult: Bootstrap | Error = opts.bootstrap ?? { cameras: [] }
+  let bootstrapResult: Bootstrap | Error = opts.bootstrap ?? makeBootstrap()
   let current: ProtectStatus = opts.status ?? { state: 'connecting', cooldownSeconds: 0 }
   let rtspError: Error | undefined
   let snapshotError: Error | undefined
@@ -305,6 +409,11 @@ export function mockSource(
   let luxResult: number | Error = 120
   let writeError: Error | ((cameraId: string) => Error | undefined) | undefined
   let snapshotCounter = 0
+  let lcdError: Error | undefined
+  let chimeError: Error | undefined
+  let talkbackError: Error | undefined
+  let talkbackGate: Deferred<void> | undefined
+  let talkbackRate = 16000
   const statusSubs = new Set<(s: ProtectStatus) => void>()
   const updateSubs = new Set<(u: ProtectUpdate) => void>()
 
@@ -324,6 +433,27 @@ export function mockSource(
     lightCalls: [],
     setWriteError(err) {
       writeError = err
+    },
+    lcdCalls: [],
+    chimeVolumeCalls: [],
+    chimePlayCalls: [],
+    talkbackCalls: [],
+    talkbackChannels: [],
+    setLcdError(err) {
+      lcdError = err
+    },
+    setChimeError(err) {
+      chimeError = err
+    },
+    setTalkbackError(err) {
+      talkbackError = err
+    },
+    holdTalkback() {
+      talkbackGate = deferred<void>()
+      return talkbackGate
+    },
+    setTalkbackSamplingRate(hz) {
+      talkbackRate = hz
     },
     setBootstrap(result) {
       bootstrapResult = result
@@ -402,6 +532,31 @@ export function mockSource(
       const err = typeof writeError === 'function' ? writeError(cameraId) : writeError
       if (err) throw err
     },
+    async setLcdMessage(cameraId, message) {
+      source.lcdCalls.push({ cameraId, message })
+      await Promise.resolve()
+      if (lcdError) throw lcdError
+    },
+    async setChimeVolume(chimeId, volume) {
+      source.chimeVolumeCalls.push({ chimeId, volume })
+      await Promise.resolve()
+      if (chimeError) throw chimeError
+    },
+    async playChime(chimeId, sound) {
+      source.chimePlayCalls.push({ chimeId, sound })
+      await Promise.resolve()
+      if (chimeError) throw chimeError
+    },
+    async openTalkback(cameraId) {
+      source.talkbackCalls.push(cameraId)
+      const gate = talkbackGate
+      talkbackGate = undefined
+      await (gate ? gate.promise : Promise.resolve())
+      if (talkbackError) throw talkbackError
+      const channel = mockTalkbackChannel(talkbackRate)
+      source.talkbackChannels.push(channel)
+      return channel
+    },
     async close() {
       source.closeCalls++
     },
@@ -420,8 +575,23 @@ export interface MockProcess extends FfmpegProcess {
   exit(info?: Partial<ExitInfo>): void
 }
 
+/** A process started with startPiped(): records the stdin text and exposes a controllable `output` stream. */
+export interface MockPipedProcess extends MockProcess {
+  /** The text handed to startPiped() as stdin (the SDP). */
+  readonly stdin: string
+  readonly output: AsyncIterable<Uint8Array>
+  /** Make `chunk` available on the process's output. */
+  push(chunk: Uint8Array): void
+  /** End the output stream (EOF), without exiting the process. */
+  endOutput(): void
+}
+
 export interface MockRunner extends FfmpegRunner {
+  /** startPiped() as the real runner will expose it (declared here so the mock stands alone). */
+  startPiped(args: string[], hooks: { stdin: string; onExit: (info: ExitInfo) => void }): MockPipedProcess
   readonly started: MockProcess[]
+  /** The subset of `started` created by startPiped(). */
+  readonly startedPiped: MockPipedProcess[]
   readonly running: MockProcess[]
   /** Every convert() call, in order. */
   readonly convertCalls: Array<{ args: string[]; input: Buffer }>
@@ -431,10 +601,12 @@ export interface MockRunner extends FfmpegRunner {
 
 export function mockRunner(): MockRunner {
   const started: MockProcess[] = []
+  const startedPiped: MockPipedProcess[] = []
   const convertCalls: Array<{ args: string[]; input: Buffer }> = []
   let convertResult: Buffer | Error = Buffer.from('converted')
   const runner: MockRunner = {
     started,
+    startedPiped,
     convertCalls,
     setConvertResult(result) {
       convertResult = result
@@ -466,8 +638,165 @@ export function mockRunner(): MockRunner {
       started.push(proc)
       return proc
     },
+    startPiped(args, hooks) {
+      const chunks: Uint8Array[] = []
+      let ended = false
+      let wake: (() => void) | undefined
+      const output: AsyncIterable<Uint8Array> = {
+        [Symbol.asyncIterator]() {
+          return {
+            async next(): Promise<IteratorResult<Uint8Array>> {
+              for (;;) {
+                if (chunks.length > 0) return { done: false, value: chunks.shift()! }
+                if (ended) return { done: true, value: undefined }
+                await new Promise<void>((resolve) => {
+                  wake = resolve
+                })
+              }
+            },
+            async return(): Promise<IteratorResult<Uint8Array>> {
+              ended = true
+              return { done: true, value: undefined }
+            },
+          }
+        },
+      }
+      const proc: MockPipedProcess = {
+        args: [...args],
+        stdin: hooks.stdin,
+        output,
+        pid: 40000 + started.length,
+        stopCalls: 0,
+        exited: false,
+        stop() {
+          proc.stopCalls++
+          ended = true
+          wake?.()
+        },
+        exit(info = {}) {
+          if (proc.exited) return
+          proc.exited = true
+          ended = true
+          wake?.()
+          hooks.onExit({ code: 1, signal: null, stderrTail: '', ...info })
+        },
+        push(chunk) {
+          chunks.push(chunk)
+          wake?.()
+        },
+        endOutput() {
+          ended = true
+          wake?.()
+        },
+      }
+      started.push(proc)
+      startedPiped.push(proc)
+      return proc
+    },
   }
   return runner
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fake UDP socket (the talkback relay's return-port socket). Structurally a `UdpSocketLike`.
+
+export interface FakeUdpSocket {
+  /** The port bind() was called with (undefined until then). */
+  bound: number | undefined
+  /** Every send(): what the relay forwarded and where. */
+  sent: Array<{ buf: Buffer; port: number; address: string }>
+  closeCalls: number
+  readonly closed: boolean
+  bind(port: number, cb?: () => void): void
+  on(event: 'message', listener: (msg: Buffer, rinfo: { address: string }) => void): FakeUdpSocket
+  on(event: 'error', listener: (err: Error) => void): FakeUdpSocket
+  send(msg: Buffer, port: number, address: string): void
+  close(): void
+  /**
+   * A datagram arrives on the bound port, by default from the HomeKit controller (HOMEKIT_TARGET_ADDRESS). Ignored once
+   * the socket is closed, like a real closed socket.
+   */
+  emitMessage(buf: Buffer, from?: string): void
+  emitError(err: Error): void
+}
+
+export function fakeUdpSocket(): FakeUdpSocket {
+  const messageListeners: Array<(msg: Buffer, rinfo: { address: string }) => void> = []
+  const errorListeners: Array<(err: Error) => void> = []
+  const socket: FakeUdpSocket = {
+    bound: undefined,
+    sent: [],
+    closeCalls: 0,
+    closed: false,
+    bind(port, cb) {
+      socket.bound = port
+      if (cb) queueMicrotask(cb)
+    },
+    on(event: 'message' | 'error', listener: ((msg: Buffer, rinfo: { address: string }) => void) & ((err: Error) => void)) {
+      if (event === 'message') messageListeners.push(listener)
+      else errorListeners.push(listener)
+      return socket
+    },
+    send(msg, port, address) {
+      if (socket.closed) return
+      socket.sent.push({ buf: Buffer.from(msg), port, address })
+    },
+    close() {
+      socket.closeCalls++
+      ;(socket as { closed: boolean }).closed = true
+    },
+    emitMessage(buf, from = HOMEKIT_TARGET_ADDRESS) {
+      if (socket.closed) return
+      for (const l of [...messageListeners]) l(buf, { address: from })
+    },
+    emitError(err) {
+      if (socket.closed) return
+      for (const l of [...errorListeners]) l(err)
+    },
+  }
+  return socket
+}
+
+export interface FakeUdpFactory {
+  /** Pass as `createSocket` / `createUdpSocket`. */
+  create: () => FakeUdpSocket
+  /** Every socket created, in order. */
+  readonly sockets: FakeUdpSocket[]
+  /** Sockets created and not yet closed. */
+  readonly open: FakeUdpSocket[]
+}
+
+export function fakeUdpFactory(): FakeUdpFactory {
+  const sockets: FakeUdpSocket[] = []
+  return {
+    sockets,
+    create() {
+      const socket = fakeUdpSocket()
+      sockets.push(socket)
+      return socket
+    },
+    get open() {
+      return sockets.filter((s) => !s.closed)
+    },
+  }
+}
+
+/** An RTP datagram (version 2, given payload type, 12-byte header + payload). */
+export function rtpPacket(opts: { pt?: number; seq?: number; payload?: string } = {}): Buffer {
+  const header = Buffer.alloc(12)
+  header[0] = 0x80
+  header[1] = (opts.pt ?? 110) & 0x7f
+  header.writeUInt16BE(opts.seq ?? 1, 2)
+  return Buffer.concat([header, Buffer.from(opts.payload ?? 'audio')])
+}
+
+/** An RTCP datagram (version 2, packet type 200 = sender report unless overridden). */
+export function rtcpPacket(type = 200): Buffer {
+  const packet = Buffer.alloc(28)
+  packet[0] = 0x80
+  packet[1] = type
+  packet.writeUInt16BE(6, 2)
+  return packet
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -633,6 +962,16 @@ export function makeJpeg(width: number, height: number, opts: { sof?: number; ta
 // Fake `unifi-protect` client (the library boundary). Enough of ProtectClient for UnifiProtectSource: a camera store,
 // a controllable realtime event stream, and a connection observer that never reports a transition.
 
+export interface FakeTalkbackSession {
+  samplingRate: number
+  /** Every chunk drained from the sources passed to send(). */
+  sent: Uint8Array[]
+  sendCalls: number
+  closeCalls: number
+  send(source: AsyncIterable<Uint8Array>): Promise<void>
+  close(): Promise<void>
+}
+
 export interface FakeLibCamera {
   id: string
   name: string
@@ -646,15 +985,43 @@ export interface FakeLibCamera {
     videoCodec: string
     hasSpeaker: boolean
     channels: ChannelInfo[]
-    featureFlags: { smartDetectTypes: string[]; hasTamperDetection: boolean; hasLuxCheck: boolean }
+    /** Absent / empty object when the doorbell shows its default screen. */
+    lcdMessage: { type?: string; text?: string; resetAt?: number | null }
+    featureFlags: { smartDetectTypes: string[]; hasTamperDetection: boolean; hasLuxCheck: boolean; isDoorbell: boolean }
     recordingSettings: { mode: string }
     ledSettings: { isEnabled: boolean }
   }
+  /** Every patch handed to update(), in order. */
   updates: unknown[]
   luxCalls: number
+  /** Every options object handed to talkback(), and the sessions it returned. */
+  talkbackCalls: Array<{ audio?: string; signal?: AbortSignal }>
+  talkbackSessions: FakeTalkbackSession[]
   snapshot(opts?: unknown): Promise<Buffer>
   lux(): Promise<number>
   update(patch?: unknown): Promise<void>
+  talkback(opts?: { audio?: string; signal?: AbortSignal }): Promise<FakeTalkbackSession>
+}
+
+export interface FakeLibChime {
+  id: string
+  name: string
+  isOnline: boolean
+  config: {
+    mac: string
+    name: string
+    type: string
+    marketName: string
+    firmwareVersion: string
+    volume: number
+    ringSettings: Array<{ cameraId: string; volume: number; repeatTimes: number; ringtoneId: string; trackNo: number }>
+  }
+  updateCalls: unknown[]
+  speakerCalls: number
+  buzzerCalls: number
+  update(patch?: unknown): Promise<void>
+  playSpeaker(): Promise<void>
+  playBuzzer(): Promise<void>
 }
 
 export interface FakeProtectClient {
@@ -662,7 +1029,10 @@ export interface FakeProtectClient {
   sensors: FakeLibSensor[]
   sensor(id: string): FakeLibSensor | undefined
   liveviews: Array<{ id: string; name: string; slots: Array<{ cameras: string[] }> }>
+  chimes: FakeLibChime[]
+  nvr: { config: { doorbellSettings: { allMessages: DoorbellMessage[] } | undefined } }
   camera(id: string): FakeLibCamera | undefined
+  chime(id: string): FakeLibChime | undefined
   events(opts?: { signal?: AbortSignal }): AsyncGenerator<unknown, void, undefined>
   connection: { observe(opts?: { signal?: AbortSignal }): AsyncGenerator<never, void, undefined> }
   [Symbol.asyncDispose](): Promise<void>
@@ -674,10 +1044,23 @@ export interface FakeProtectClient {
   removeCamera(id: string): void
   rename(id: string, name: string): void
   setOnline(id: string, online: boolean): void
+  addChime(info: ChimeInfo): FakeLibChime
+  removeChime(id: string): void
+  setChimeVolume(id: string, volume: number): void
   setLux(result: number | Error): void
+  /** Make every REST-ish call (update, play*, talkback) take this long, to expose concurrency. Default 0. */
+  callDelayMs: number
+  /** The highest number of REST-ish calls observed running at the same time. */
+  readonly maxConcurrentCalls: number
+  /** Make REST-ish calls reject with this error (undefined restores success). */
+  failCalls(err: Error | undefined): void
 }
 
-function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCamera {
+interface CallTracker {
+  run<T>(fn: () => T | Promise<T>): Promise<T>
+}
+
+function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error, calls: CallTracker): FakeLibCamera {
   const camera: FakeLibCamera = {
     id: info.id,
     name: info.name,
@@ -691,16 +1074,20 @@ function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCa
       videoCodec: info.videoCodec,
       hasSpeaker: info.hasSpeaker,
       channels: info.channels.map((c) => ({ ...c })),
+      lcdMessage: info.lcdMessage ? { type: info.lcdMessage.type, text: info.lcdMessage.text } : {},
       featureFlags: {
         smartDetectTypes: [...info.smartDetectTypes],
         hasTamperDetection: info.hasTamperDetection,
         hasLuxCheck: info.hasLuxCheck,
+        isDoorbell: info.isDoorbell,
       },
       recordingSettings: { mode: info.recordingMode },
       ledSettings: { isEnabled: info.statusLightEnabled },
     },
     updates: [],
     luxCalls: 0,
+    talkbackCalls: [],
+    talkbackSessions: [],
     async snapshot() {
       return makeJpeg(1280, 720)
     },
@@ -711,8 +1098,29 @@ function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCa
       if (result instanceof Error) throw result
       return result
     },
-    async update(patch) {
+    update(patch) {
       camera.updates.push(patch)
+      return calls.run(() => {})
+    },
+    talkback(opts = {}) {
+      camera.talkbackCalls.push(opts)
+      return calls.run(() => {
+        const session: FakeTalkbackSession = {
+          samplingRate: 16000,
+          sent: [],
+          sendCalls: 0,
+          closeCalls: 0,
+          async send(source) {
+            session.sendCalls++
+            for await (const chunk of source) session.sent.push(chunk)
+          },
+          async close() {
+            session.closeCalls++
+          },
+        }
+        camera.talkbackSessions.push(session)
+        return session
+      })
     },
   }
   return camera
@@ -780,19 +1188,94 @@ export function makeSensor(overrides: Partial<SensorInfo> & Pick<SensorInfo, 'id
 export const basementWest: SensorInfo = makeSensor({ id: 'sen-west', mac: 'AA:BB:CC:00:01:01', name: 'Basement Egress - West', batteryPercent: 70 })
 export const basementEast: SensorInfo = makeSensor({ id: 'sen-east', mac: 'AA:BB:CC:00:01:02', name: 'Basement Egress - East', batteryPercent: 48 })
 
-export function fakeProtectClient(initial: CameraInfo[] = [], initialSensors: SensorInfo[] = []): FakeProtectClient {
+function fakeLibChime(info: ChimeInfo, calls: CallTracker): FakeLibChime {
+  const chime: FakeLibChime = {
+    id: info.id,
+    name: info.name,
+    isOnline: info.isOnline,
+    config: {
+      mac: info.mac,
+      name: info.name,
+      type: 'UP Chime',
+      marketName: info.model,
+      firmwareVersion: info.firmware,
+      volume: info.volume,
+      ringSettings: [
+        { cameraId: 'cam-frontdoor', volume: info.volume, repeatTimes: 1, ringtoneId: 'tone-1', trackNo: 0 },
+        { cameraId: 'cam-backdoor', volume: info.volume, repeatTimes: 2, ringtoneId: 'tone-2', trackNo: 1 },
+      ],
+    },
+    updateCalls: [],
+    speakerCalls: 0,
+    buzzerCalls: 0,
+    update(patch) {
+      chime.updateCalls.push(patch)
+      return calls.run(() => {})
+    },
+    playSpeaker() {
+      chime.speakerCalls++
+      return calls.run(() => {})
+    },
+    playBuzzer() {
+      chime.buzzerCalls++
+      return calls.run(() => {})
+    },
+  }
+  return chime
+}
+
+export function fakeProtectClient(
+  initial: CameraInfo[] = [],
+  initialSensors: SensorInfo[] = [],
+  opts: { chimes?: ChimeInfo[]; doorbellMessages?: DoorbellMessage[] | undefined } = {},
+): FakeProtectClient {
   let luxResult: number | Error = 120
   const luxOf = () => luxResult
   const queue: unknown[] = []
   let wake: (() => void) | undefined
   let ended = false
+  let active = 0
+  let maxActive = 0
+  let callError: Error | undefined
+
+  const calls: CallTracker = {
+    async run(fn) {
+      active++
+      maxActive = Math.max(maxActive, active)
+      try {
+        if (client.callDelayMs > 0) await sleep(client.callDelayMs)
+        else await Promise.resolve()
+        if (callError) throw callError
+        return await fn()
+      } finally {
+        active--
+      }
+    },
+  }
 
   const client: FakeProtectClient = {
-    cameras: initial.map((c) => fakeLibCamera(c, luxOf)),
+    cameras: initial.map((c) => fakeLibCamera(c, luxOf, calls)),
     sensors: initialSensors.map(fakeLibSensor),
     sensor: (id) => client.sensors.find((s) => s.id === id),
     liveviews: [],
+    chimes: (opts.chimes ?? []).map((c) => fakeLibChime(c, calls)),
+    nvr: {
+      config: {
+        doorbellSettings:
+          'doorbellMessages' in opts && opts.doorbellMessages === undefined
+            ? undefined
+            : { allMessages: (opts.doorbellMessages ?? []).map((m) => ({ ...m })) },
+      },
+    },
     camera: (id) => client.cameras.find((c) => c.id === id),
+    chime: (id) => client.chimes.find((c) => c.id === id),
+    callDelayMs: 0,
+    get maxConcurrentCalls() {
+      return maxActive
+    },
+    failCalls(err) {
+      callError = err
+    },
     async *events(opts = {}) {
       const { signal } = opts
       for (;;) {
@@ -827,7 +1310,7 @@ export function fakeProtectClient(initial: CameraInfo[] = [], initialSensors: Se
       wake?.()
     },
     addCamera(info) {
-      const camera = fakeLibCamera(info, luxOf)
+      const camera = fakeLibCamera(info, luxOf, calls)
       client.cameras.push(camera)
       return camera
     },
@@ -844,6 +1327,19 @@ export function fakeProtectClient(initial: CameraInfo[] = [], initialSensors: Se
       const camera = client.camera(id)
       if (!camera) throw new Error(`fake client has no camera ${id}`)
       camera.isOnline = online
+    },
+    addChime(info) {
+      const chime = fakeLibChime(info, calls)
+      client.chimes.push(chime)
+      return chime
+    },
+    removeChime(id) {
+      client.chimes = client.chimes.filter((c) => c.id !== id)
+    },
+    setChimeVolume(id, volume) {
+      const chime = client.chime(id)
+      if (!chime) throw new Error(`fake client has no chime ${id}`)
+      chime.config.volume = volume
     },
     setLux(result) {
       luxResult = result

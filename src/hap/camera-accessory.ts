@@ -5,6 +5,7 @@ import {
   Categories,
   Characteristic,
   CameraController,
+  DoorbellController,
   H264Level,
   H264Profile,
   HAPStatus,
@@ -20,10 +21,11 @@ import type { StreamDelegateDeps, TranscodeBudget } from '../media/stream-delega
 import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import type { PortAllocator } from '../media/ports.ts'
 import type { SnapshotCache } from '../protect/snapshot-cache.ts'
-import type { CameraInfo, Log, ProtectSource, ProtectUpdate } from '../protect/types.ts'
+import type { CameraInfo, DoorbellMessage, Log, ProtectSource, ProtectUpdate } from '../protect/types.ts'
 import { CameraControls } from './camera-controls.ts'
 import type { ControlSettings } from './camera-controls.ts'
 import { CameraSensors } from './camera-sensors.ts'
+import { DoorbellFeatures } from './doorbell-accessory.ts'
 import type { SensorSettings } from './camera-sensors.ts'
 import type { MotionSwitchStore } from './motion-switch-store.ts'
 
@@ -37,6 +39,7 @@ export interface CameraAccessoryDeps {
   sensorSettings: SensorSettings
   controlSettings: ControlSettings
   options?: StreamDelegateDeps['options']
+  createUdpSocket?: StreamDelegateDeps['createUdpSocket']
   log?: Log
 }
 
@@ -57,7 +60,7 @@ function streamingOptions(info: CameraInfo, maxWidth: number | undefined): Camer
       resolutions: advertisedResolutions(info, maxWidth === undefined ? {} : { maxWidth }),
     },
     audio: {
-      twoWayAudio: false,
+      twoWayAudio: info.hasSpeaker, // the speaker is what makes talkback possible (bootstrap featureFlags.hasSpeaker)
       codecs: [
         { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_16 },
         { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_24 },
@@ -73,6 +76,7 @@ export class CameraAccessory {
   #protectFault = false
   readonly #sensors: CameraSensors
   readonly #controls: CameraControls
+  readonly #doorbell: DoorbellFeatures | undefined
   #controller: CameraController | undefined
 
   constructor(info: CameraInfo, deps: CameraAccessoryDeps) {
@@ -86,7 +90,10 @@ export class CameraAccessory {
       camera: () => this.#info,
       onUnexpectedStop: (sessionId) => controller?.forceStopStreamingSession(sessionId),
     })
-    controller = new CameraController({ delegate: this.delegate, streamingOptions: streamingOptions(info, deps.options?.maxWidth) })
+    const controllerOptions = { delegate: this.delegate, streamingOptions: streamingOptions(info, deps.options?.maxWidth) }
+    // A doorbell is a camera with a Doorbell service (the ring) as well; whether it is one is fixed when the accessory is built.
+    const doorbellController = info.isDoorbell ? new DoorbellController(controllerOptions) : undefined
+    controller = doorbellController ?? new CameraController(controllerOptions)
     this.accessory.configureController(controller)
     this.#controller = controller
 
@@ -105,6 +112,13 @@ export class CameraAccessory {
       isFaulted: () => this.faulted,
       ...(deps.log !== undefined && { log: deps.log }),
     })
+    if (doorbellController) {
+      this.#doorbell = new DoorbellFeatures(this.accessory, doorbellController, info, {
+        source: deps.source,
+        isFaulted: () => this.faulted,
+        ...(deps.log !== undefined && { log: deps.log }),
+      })
+    }
   }
 
   get info(): CameraInfo {
@@ -121,12 +135,19 @@ export class CameraAccessory {
     this.#writeInformation()
     this.#sensors.reconcile(info)
     this.#controls.reconcile(info)
+    this.#doorbell?.reconcile(info)
     if (wasFaulted !== this.faulted) this.#announceFault()
   }
 
-  /** Routes a realtime motion / smart-detect / tamper update to the sensors. */
+  /** Routes a realtime ring to the doorbell and motion / smart-detect / tamper updates to the sensors. */
   applyEvent(update: ProtectUpdate): void {
-    this.#sensors.apply(update)
+    if (update.kind === 'ring') this.#doorbell?.ring() // a ring is valid even while Protect is faulted: it came from Protect
+    else this.#sensors.apply(update)
+  }
+
+  /** The doorbell messages Protect offers; no-op on a camera that is not a doorbell. */
+  setDoorbellMessages(messages: DoorbellMessage[]): void {
+    this.#doorbell?.setMessages(messages)
   }
 
   /** Stops timers and live streams; call before the accessory leaves the bridge. */
@@ -171,7 +192,11 @@ export class CameraAccessory {
       // Pushes the error (or, on recovery, the current value) to subscribed Home app clients.
       status.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : status.value)
     }
-    for (const characteristic of [...this.#sensors.faultCharacteristics(), ...this.#controls.faultCharacteristics()]) {
+    for (const characteristic of [
+      ...this.#sensors.faultCharacteristics(),
+      ...this.#controls.faultCharacteristics(),
+      ...(this.#doorbell?.faultCharacteristics() ?? []),
+    ]) {
       characteristic.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : characteristic.value)
     }
   }

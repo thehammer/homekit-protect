@@ -11,6 +11,7 @@ import { ProtectUnavailableError } from '../protect/types.ts'
 import type { CameraInfo } from '../protect/types.ts'
 import {
   channelByWidth,
+  fakeUdpFactory,
   g5Pro,
   hasFlagValue,
   hevcCamera,
@@ -42,6 +43,7 @@ function setup(
   const ports = new PortAllocator({ min: PORT_MIN, max: PORT_MAX })
   const transcodes = new TranscodeBudget(opts.maxTranscodes ?? 2)
   const snapshots = new SnapshotCache()
+  const udp = fakeUdpFactory() // cameras with a speaker open a talkback return socket on START: never a real one in tests
   const delegate = new ProtectStreamingDelegate({
     camera: () => camera,
     source,
@@ -49,6 +51,7 @@ function setup(
     ports,
     transcodes,
     snapshots,
+    createUdpSocket: udp.create,
     // the production default is to re-encode; most tests here exercise the copy path, so opt out unless a test says otherwise
     options: { forceTranscode: false, ...opts.options },
   })
@@ -60,6 +63,7 @@ function setup(
     ports,
     transcodes,
     delegate,
+    udp,
     snapshot(width = 640, height = 360) {
       return new Promise<{ error?: Error | number; buffer?: Buffer }>((resolve) => {
         delegate.handleSnapshotRequest({ width, height }, (error, buffer) => {
@@ -399,6 +403,7 @@ describe('ProtectStreamingDelegate', () => {
         ports: first.ports,
         transcodes: first.transcodes,
         snapshots: new SnapshotCache(),
+        createUdpSocket: fakeUdpFactory().create, // hevcCamera has a speaker: never bind a real talkback socket in tests
       })
       await first.open('s1')
       await new Promise<void>((resolve) => other.prepareStream(prepareRequest('o1'), () => resolve()))

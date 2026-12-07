@@ -32,6 +32,24 @@ export interface LiveviewInfo {
   cameraIds: string[]
 }
 
+/** A doorbell LCD message as Protect lists them (`nvr.doorbellSettings.allMessages`): e.g. DO_NOT_DISTURB, LEAVE_PACKAGE_AT_DOOR, CUSTOM_MESSAGE. */
+export interface DoorbellMessage {
+  type: string
+  text: string
+}
+
+export interface ChimeInfo {
+  id: string
+  /** Device MAC (stable). The HomeKit accessory UUID derives from this. */
+  mac: string
+  name: string
+  model: string
+  firmware: string
+  isOnline: boolean
+  /** Ring volume, 0-100. */
+  volume: number
+}
+
 export interface CameraInfo {
   /** Protect device id. Not stable across re-adoption: never derive HomeKit identity from it. */
   id: string
@@ -45,6 +63,10 @@ export interface CameraInfo {
   /** Camera-wide video codec as reported by Protect: "h264" or "h265". */
   videoCodec: string
   hasSpeaker: boolean
+  /** Bootstrap `featureFlags.isDoorbell`: the camera is a doorbell (G4 Doorbell): ring events, LCD messages. */
+  isDoorbell: boolean
+  /** The message currently on a doorbell's LCD, or null (the default screen). */
+  lcdMessage: DoorbellMessage | null
   /** Smart-detect object types the model supports (bootstrap `featureFlags.smartDetectTypes`): person, vehicle, animal, package, ... */
   smartDetectTypes: string[]
   /** Bootstrap `featureFlags.hasTamperDetection`. */
@@ -94,6 +116,10 @@ export interface Bootstrap {
   sensors?: SensorInfo[]
   /** Absent means "none known" (older callers and tests). */
   liveviews?: LiveviewInfo[]
+  /** Absent means "no chimes". */
+  chimes?: ChimeInfo[]
+  /** Messages a doorbell can show (controller-wide). Absent means "none known". */
+  doorbellMessages?: DoorbellMessage[]
 }
 
 /** Domain events from Protect's realtime stream (mapped in protect/realtime.ts). `at` is epoch milliseconds. */
@@ -111,6 +137,11 @@ export type ProtectUpdate =
   | { kind: 'sensorRemoved'; sensorId: string }
   /** The complete liveview list after any liveview was added, edited or removed. */
   | { kind: 'liveviews'; liveviews: LiveviewInfo[] }
+  /** A doorbell button press (`doorbellRing`). */
+  | { kind: 'ring'; cameraId: string; at: number }
+  | { kind: 'chime'; chime: ChimeInfo }
+  | { kind: 'chimeAdded'; chime: ChimeInfo }
+  | { kind: 'chimeRemoved'; chimeId: string }
 
 export type ProtectState = 'connecting' | 'ok' | 'cooldown' | 'auth_failed' | 'unreachable'
 
@@ -128,6 +159,17 @@ export class ProtectUnavailableError extends Error {
     this.name = 'ProtectUnavailableError'
     this.status = status
   }
+}
+
+/**
+ * A live two-way-audio channel to a camera's speaker. `send` drains an ADTS AAC stream (cut anywhere) at `samplingRate`
+ * until the source ends; it rejects if the channel breaks. `close` is idempotent.
+ */
+export interface TalkbackChannel {
+  /** Sampling rate in hertz the camera plays talkback at. */
+  readonly samplingRate: number
+  send(source: AsyncIterable<Uint8Array>): Promise<void>
+  close(): Promise<void>
 }
 
 /**
@@ -156,6 +198,17 @@ export interface ProtectSource {
   setRecordingMode(cameraId: string, mode: RecordingMode): Promise<void>
   /** PATCH one camera's status light. Same contract as setRecordingMode. */
   setStatusLight(cameraId: string, enabled: boolean): Promise<void>
+  /**
+   * Show a message on a doorbell's LCD (`message`), or clear it (`null`). One queued REST call.
+   * Throws ProtectUnavailableError when Protect cannot be used.
+   */
+  setLcdMessage(cameraId: string, message: DoorbellMessage | null): Promise<void>
+  /** Set a chime's ring volume (integer 0-100). One queued REST call. */
+  setChimeVolume(chimeId: string, volume: number): Promise<void>
+  /** Play a chime's ringtone (`speaker`) or buzzer. One queued REST call. */
+  playChime(chimeId: string, sound: 'speaker' | 'buzzer'): Promise<void>
+  /** Open two-way audio to a camera (needs `hasSpeaker`). Throws ProtectUnavailableError when Protect is down. */
+  openTalkback(cameraId: string): Promise<TalkbackChannel>
   /** Release sockets and timers. */
   close(): Promise<void>
 }

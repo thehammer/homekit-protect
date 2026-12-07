@@ -4,7 +4,7 @@ A native HomeKit bridge for UniFi Protect. One HAP bridge ("Maisie Protect"), on
 exposed as a HomeKit camera. Runs as its own container on Tokyo. This is a service, not a `PluginAction` plugin
 (HomeKit is not a REST/AI/dashboard surface), so the Three Surfaces rule does not apply to it.
 
-Status: **W4** (UP Sense window sensors) on top of **W2** (all cameras, motion / occupancy / smart-detect sensors, realtime sync, cached snapshots). W1 delivered the skeleton, pairing and the Loft live view.
+Status: **W3** (doorbell ring, doorbell message switches, UP Chime, two-way audio). W5 added liveview scenes and camera operating-mode controls; W4 the UP Sense window sensors; W2 all cameras, motion / occupancy / smart-detect sensors, realtime sync and cached snapshots; W1 the skeleton, pairing and the Loft live view.
 
 ## Runtime decisions
 
@@ -33,6 +33,8 @@ src/protect/snapshot-cache.ts 15 s snapshot cache
 src/protect/realtime.ts       unifi-protect realtime events -> domain ProtectUpdate (malformed events logged, never thrown)
 src/hap/bridge.ts             bridge + reconcile (add / rename / remove cameras without a restart), applyUpdate()
 src/hap/camera-accessory.ts   one camera: streaming controller + faults
+src/hap/doorbell-accessory.ts ring (debounced) + LCD message switches for a doorbell camera
+src/hap/chime-accessory.ts    UP Chime: volume Lightbulb + play switches
 src/hap/camera-sensors.ts     motion, occupancy, smart-detect, motion switch, tamper, ambient light
 src/hap/camera-controls.ts    opt-in recording-mode and status-light switches (W5)
 src/hap/liveview-accessories.ts  liveview scenes: security system + switches (W5)
@@ -43,6 +45,7 @@ src/media/ffmpeg-runner.ts    spawn boundary (live views, plus one-shot convert 
 src/media/resolutions.ts      resolutions advertised to HomeKit per camera
 src/media/snapshot.ts         one snapshot fetch; ffmpeg downscale only if Protect ignored the size
 src/media/stream-delegate.ts  HAP CameraStreamingDelegate
+src/media/talkback.ts         two-way audio relay: UDP return port -> ffmpeg (AAC-ELD decode) -> Protect talkback channel
 src/media/ports.ts            UDP return-port allocator
 ```
 
@@ -154,3 +157,24 @@ option (b) (an explicit name -> scene mapping in the config file) is not built.
 
 `src/media/ffmpeg-args.ts` follows the RTP/SRTP argument shape used by homebridge-unifi-protect
 (ISC, hjdhjd, v8.5.1). No code is copied from homebridge-plugin-utils (B5).
+
+## Doorbell, chime and two-way audio (W3)
+
+* **Ring.** A camera with `featureFlags.isDoorbell` (Front Door, G4 Doorbell) is built with hap-nodejs' `DoorbellController`
+  (Doorbell service as primary, plus the usual streaming service). A realtime `doorbellRing` becomes one
+  `ProgrammableSwitchEvent` SINGLE_PRESS; further rings within 2 s are dropped (`RING_DEBOUNCE_MS`).
+* **Doorbell messages.** One Switch per LCD message in `nvr.doorbellSettings.allMessages` ("Do not disturb", "Leave package
+  at door", custom ones). On sets the message (one queued `camera.update({ lcdMessage })`), Off clears it
+  (`lcdMessage: {}`). The switches show what Protect reports (the next realtime packet), not what was written.
+* **Chime.** One accessory per UP Chime: a Lightbulb whose Brightness is the ring volume 0-100 (On = volume > 0; turning it
+  on restores the last non-zero volume, default 50) and two momentary Switches, "Play Chime" (ringtone) and "Play Buzzer".
+  Volume is written to the chime's `volume` and to every `ringSettings` entry, since Protect plays a doorbell's ring at the
+  per-camera setting.
+* **Two-way audio.** Advertised only for cameras with `featureFlags.hasSpeaker` (Loft, Hiro's Room, Front Door). The Home
+  app's AAC-ELD arrives on the audio return port we announce. `TalkbackRelay` accepts only RTP version 2 datagrams from
+  the controller address of that session (anything else on the LAN cannot open a talkback channel), drops the RTCP
+  multiplexed on that port,
+  and on the first RTP packet opens the Protect talkback channel (`camera.talkback({ audio: 'aac' })`) and an ffmpeg that
+  reads an SDP on stdin (libfdk_aac decode), encodes ADTS AAC at the camera's talkback rate and pipes it to the channel.
+  Nothing is opened until the user speaks. It never retries; when Protect is down it ends quietly (ffmpeg killed, socket and
+  ports released) and the live view keeps playing. There is no echo cancellation.

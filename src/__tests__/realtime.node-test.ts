@@ -4,8 +4,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRealtimeMapper } from '../protect/realtime.ts'
-import type { CameraInfo, LiveviewInfo, ProtectUpdate } from '../protect/types.ts'
-import { g5Pro, loftG3Instant, recordingLog } from './helpers.ts'
+import type { CameraInfo, ChimeInfo, LiveviewInfo, ProtectUpdate } from '../protect/types.ts'
+import { chimeFixture, frontDoorG4Doorbell, g5Pro, loftG3Instant, makeChime, recordingLog } from './helpers.ts'
 import type { RecordingLog } from './helpers.ts'
 
 const AT = 1_780_000_000_000
@@ -158,11 +158,8 @@ describe('createRealtimeMapper', () => {
   describe('events that are not about cameras', () => {
     const IGNORED: Array<[string, unknown]> = [
       ['a sensor patch', { kind: 'devicePatched', modelKey: 'sensor', id: 's1', patch: { isMotionDetected: true } }],
-      ['a chime patch', { kind: 'devicePatched', modelKey: 'chime', id: 'ch1', patch: { name: 'x' } }],
       ['an NVR patch', { kind: 'devicePatched', modelKey: 'nvr', id: 'nvr1', patch: { name: 'x' } }],
       ['a sensor being added', { kind: 'deviceAdded', modelKey: 'sensor', id: 's1' }],
-      ['a chime being removed', { kind: 'deviceRemoved', modelKey: 'chime', id: 'ch1' }],
-      ['a doorbell ring', { kind: 'doorbellRing', cameraId: loftG3Instant.id, eventId: 'e', at: AT }],
       ['a button press', { kind: 'buttonPressed', deviceId: 'fob1', eventId: 'e', at: AT }],
       ['an auth detection', { kind: 'authDetected', cameraId: loftG3Instant.id, eventId: 'e', at: AT }],
       ['a bootstrap reload', { kind: 'bootstrapLoaded' }],
@@ -190,6 +187,10 @@ describe('createRealtimeMapper', () => {
       ['smartDetect with non-array objectTypes', { kind: 'smartDetect', cameraId: 'c', eventId: 'e', at: AT, objectTypes: 'person' }],
       ['smartDetect without objectTypes', { kind: 'smartDetect', cameraId: 'c', eventId: 'e', at: AT }],
       ['tamperDetected without a cameraId', { kind: 'tamperDetected', eventId: 'e', at: AT }],
+      ['doorbellRing without a cameraId', { kind: 'doorbellRing', eventId: 'e', at: AT }],
+      ['doorbellRing with a numeric cameraId', { kind: 'doorbellRing', cameraId: 7, eventId: 'e', at: AT }],
+      ['doorbellRing without a timestamp', { kind: 'doorbellRing', cameraId: 'c', eventId: 'e' }],
+      ['doorbellRing with a string timestamp', { kind: 'doorbellRing', cameraId: 'c', eventId: 'e', at: 'now' }],
     ]
     for (const [what, event] of MALFORMED) {
       it(`returns null and warns once for ${what}, without throwing`, () => {
@@ -258,6 +259,96 @@ describe('createRealtimeMapper', () => {
       const map = createRealtimeMapper({ camera: () => undefined, sensor: () => undefined, liveviews: () => [away], log })
       map({ kind: 'deviceAdded', modelKey: 'liveview', id: 'lv1' })
       assert.equal(log.messages.warn.length, 0)
+    })
+  })
+})
+
+describe('createRealtimeMapper: doorbells and chimes', () => {
+  function setupChimes(chimes: ChimeInfo[] = [chimeFixture]) {
+    const store = new Map(chimes.map((c) => [c.id, c]))
+    const log: RecordingLog = recordingLog()
+    const map = createRealtimeMapper({
+      camera: (id) => (id === frontDoorG4Doorbell.id ? frontDoorG4Doorbell : undefined),
+      sensor: () => undefined,
+      liveviews: () => [],
+      chime: (id) => store.get(id),
+      log,
+    })
+    return {
+      map,
+      log,
+      set(chime: ChimeInfo) {
+        store.set(chime.id, chime)
+      },
+    }
+  }
+  const chimePatched = (id: string, patch: Record<string, unknown> = {}) => ({ kind: 'devicePatched', modelKey: 'chime', id, patch })
+
+  describe('doorbell rings', () => {
+    it('maps doorbellRing to a ring update for that camera', () => {
+      const { map } = setupChimes()
+      const update = map({ kind: 'doorbellRing', cameraId: frontDoorG4Doorbell.id, eventId: 'e1', at: AT })
+      assert.deepEqual(update, { kind: 'ring', cameraId: frontDoorG4Doorbell.id, at: AT })
+    })
+
+    it('passes a ring through even for a camera the lookup does not know', () => {
+      const { map } = setupChimes()
+      assert.deepEqual(map({ kind: 'doorbellRing', cameraId: 'cam-unknown', eventId: 'e', at: AT }), {
+        kind: 'ring',
+        cameraId: 'cam-unknown',
+        at: AT,
+      })
+    })
+  })
+
+  describe('chime devices', () => {
+    it('reports a changed chime (volume) as a chime update carrying the post-event info', () => {
+      const t = setupChimes()
+      t.set({ ...chimeFixture, volume: 20 })
+      const update = t.map(chimePatched(chimeFixture.id, { volume: 20 }))
+      assert.deepEqual(update, { kind: 'chime', chime: { ...chimeFixture, volume: 20 } })
+    })
+
+    it('reports a chime going offline', () => {
+      const t = setupChimes()
+      t.set({ ...chimeFixture, isOnline: false })
+      const update = t.map(chimePatched(chimeFixture.id, { state: 'DISCONNECTED' }))
+      assert.ok(update?.kind === 'chime')
+      assert.equal(update.chime.isOnline, false)
+    })
+
+    it('stays quiet for a patch that changes nothing HomeKit shows', () => {
+      const t = setupChimes()
+      t.set({ ...chimeFixture, volume: 20 })
+      assert.equal(t.map(chimePatched(chimeFixture.id, { volume: 20 }))?.kind, 'chime')
+      assert.equal(t.map(chimePatched(chimeFixture.id, { lastSeen: AT })), null)
+    })
+
+    it('reports a newly adopted chime as chimeAdded', () => {
+      const added = makeChime({ id: 'chime-2', mac: 'AA:BB:CC:00:01:02', name: 'Hall Chime' })
+      const t = setupChimes([added])
+      const update = t.map({ kind: 'deviceAdded', modelKey: 'chime', id: added.id })
+      assert.deepEqual(update, { kind: 'chimeAdded', chime: added })
+    })
+
+    it('reports a removed chime as chimeRemoved', () => {
+      const t = setupChimes([])
+      assert.deepEqual(t.map({ kind: 'deviceRemoved', modelKey: 'chime', id: chimeFixture.id }), {
+        kind: 'chimeRemoved',
+        chimeId: chimeFixture.id,
+      })
+    })
+
+    it('drops a chime event for a chime the store does not know, without a warning', () => {
+      const t = setupChimes([])
+      assert.equal(t.map(chimePatched('chime-nope', { name: 'x' })), null)
+      assert.deepEqual(t.log.messages.warn, [])
+    })
+
+    it('does not mix chime memory up with cameras: a camera patch still reports once', () => {
+      const t = setupChimes()
+      const update = t.map({ kind: 'devicePatched', modelKey: 'camera', id: frontDoorG4Doorbell.id, patch: { name: 'Front' } })
+      assert.equal(update?.kind, 'camera')
     })
   })
 })

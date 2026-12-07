@@ -20,6 +20,8 @@ import { buildFfmpegArgs } from './ffmpeg-args.ts'
 import type { FfmpegProcess, FfmpegRunner } from './ffmpeg-runner.ts'
 import type { PortAllocator } from './ports.ts'
 import { fetchSnapshot } from './snapshot.ts'
+import { TalkbackRelay } from './talkback.ts'
+import type { UdpSocketLike } from './talkback.ts'
 
 /** B6: hard cap on concurrent CPU transcodes, shared by every camera. */
 export class TranscodeBudget {
@@ -57,6 +59,8 @@ export interface StreamDelegateDeps {
   transcodes: TranscodeBudget
   snapshots: SnapshotCache
   options?: { maxWidth?: number; forceTranscode?: boolean }
+  /** Test seam: the UDP socket two-way audio listens on. */
+  createUdpSocket?: () => UdpSocketLike
   /** Called when ffmpeg dies on its own, so the controller can tell the Home app the stream ended. */
   onUnexpectedStop?: (sessionId: string) => void
   log?: Log
@@ -77,6 +81,7 @@ interface PreparedSession {
 interface LiveSession {
   prepared: PreparedSession
   process?: FfmpegProcess
+  talkback?: TalkbackRelay
   transcoding: boolean
   cancelled: boolean
 }
@@ -199,12 +204,32 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
           this.#deps.onUnexpectedStop?.(request.sessionID)
         },
       })
+      if (camera.hasSpeaker && request.audio.codec === AudioStreamingCodecType.AAC_ELD) {
+        live.talkback = this.#startTalkback(request, prepared)
+      }
       callback()
     } catch (err) {
       this.#log.warn(`${camera.name}: live view failed to start: ${errorMessage(err)}`)
       this.#cleanup(request.sessionID)
       callback(asError(err))
     }
+  }
+
+  /** Two-way audio rides the same HomeKit session: the Home app sends its voice to the audio return port we announced. */
+  #startTalkback(request: StartStreamRequest, prepared: PreparedSession): TalkbackRelay {
+    const { camera, source, runner, ports, createUdpSocket } = this.#deps
+    const relay = new TalkbackRelay(
+      { camera, source, runner, ports, log: this.#log, ...(createUdpSocket && { createSocket: createUdpSocket }) },
+      {
+        returnPort: prepared.audioReturnPort,
+        srtp: prepared.audioSrtp,
+        payloadType: request.audio.pt,
+        sampleRateKHz: request.audio.sample_rate,
+        peerAddress: prepared.address,
+      },
+    )
+    relay.start()
+    return relay
   }
 
   #plan(camera: CameraInfo, requestedWidth: number, transcodeAvailable: boolean): StreamPlan {
@@ -234,6 +259,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
     const live = this.#live.get(sessionId)
     if (live) {
       this.#live.delete(sessionId)
+      live.talkback?.stop() // before the return port it listens on goes back to the pool
       if (live.transcoding) this.#deps.transcodes.release()
     }
     this.#releasePrepared(sessionId)

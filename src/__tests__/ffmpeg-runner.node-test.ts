@@ -159,3 +159,88 @@ describe('createFfmpegRunner', () => {
     assert.equal(hooks.exits.length, 1)
   })
 })
+
+describe('createFfmpegRunner.startPiped', () => {
+  // The child is `node -e`: it echoes stdin (the SDP stand-in) to stdout in upper case, so the test sees both directions.
+  const ECHO_UPPER = `process.stdin.on('data', (d) => process.stdout.write(String(d).toUpperCase()))`
+
+  async function collect(output: AsyncIterable<Uint8Array>): Promise<string> {
+    const chunks: Buffer[] = []
+    for await (const chunk of output) chunks.push(Buffer.from(chunk))
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  it('writes the stdin text to the child and exposes the child stdout as `output`', async () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', `process.stdin.once('data', (d) => { process.stdout.write('got:' + d); process.exit(0) })`], {
+      stdin: 'v=0 sdp text',
+      ...hooks,
+    })
+    assert.equal(await collect(proc.output), 'got:v=0 sdp text')
+    assert.equal((await hooks.first).code, 0)
+  })
+
+  it('keeps streaming output while the child runs', async () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', ECHO_UPPER], { stdin: 'abc', ...hooks })
+    const iterator = proc.output[Symbol.asyncIterator]()
+    const first = await iterator.next()
+    assert.equal(first.done, false)
+    assert.equal(Buffer.from(first.value as Uint8Array).toString('utf8'), 'ABC')
+    proc.stop()
+    await hooks.first
+  })
+
+  it('exposes the child pid', () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', LONG_RUNNING], { stdin: '', ...hooks })
+    assert.equal(typeof proc.pid, 'number')
+    proc.stop()
+  })
+
+  it('reports the exit code and stderr of a failing child', async () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', `console.error('bad sdp'); process.exit(4)`], { stdin: 'x', ...hooks })
+    const info = await hooks.first
+    assert.equal(info.code, 4)
+    assert.match(info.stderrTail, /bad sdp/)
+    await collect(proc.output) // the stream ends once the child is gone
+  })
+
+  it('stop() terminates the child and ends `output`', async () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', LONG_RUNNING], { stdin: 'x', ...hooks })
+    const drained = collect(proc.output)
+    await sleep(100)
+    proc.stop()
+    const info = await hooks.first
+    assert.ok(info.signal !== null || info.code !== 0, 'terminated, not a clean exit')
+    await drained
+    assert.equal(hooks.exits.length, 1)
+  })
+
+  it('stop() on an already-exited child is a harmless no-op that still reports exit only once', async () => {
+    const hooks = exitCollector()
+    const proc = newRunner().startPiped(['-e', 'process.exit(0)'], { stdin: '', ...hooks })
+    await hooks.first
+    assert.doesNotThrow(() => proc.stop())
+    await sleep(100)
+    assert.equal(hooks.exits.length, 1)
+  })
+
+  it('reports a missing binary through onExit instead of throwing', async () => {
+    const hooks = exitCollector()
+    const runner = createFfmpegRunner({ ffmpegPath: '/definitely/not/a/real/ffmpeg-binary', killGraceMs: 100 })
+    assert.doesNotThrow(() => runner.startPiped(['-version'], { stdin: 'x', ...hooks }))
+    const info = await Promise.race([hooks.first, sleep(3000).then(() => undefined)])
+    assert.ok(info, 'onExit must fire when the binary cannot be spawned')
+  })
+
+  it('a child that exits before reading stdin does not crash the process', async () => {
+    const hooks = exitCollector()
+    newRunner().startPiped(['-e', 'process.exit(0)'], { stdin: 'x'.repeat(1_000_000), ...hooks })
+    await hooks.first
+    await sleep(100)
+  })
+})
+
