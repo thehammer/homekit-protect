@@ -20,6 +20,18 @@ export interface ChannelInfo {
   rtspAlias: string
 }
 
+/** Protect's `recordingSettings.mode`. */
+export type RecordingMode = 'always' | 'detections' | 'never'
+
+export const RECORDING_MODES: readonly RecordingMode[] = ['always', 'detections', 'never']
+
+/** A saved Protect liveview: a named layout of cameras. Slots are flattened to the camera ids they show. */
+export interface LiveviewInfo {
+  id: string
+  name: string
+  cameraIds: string[]
+}
+
 export interface CameraInfo {
   /** Protect device id. Not stable across re-adoption: never derive HomeKit identity from it. */
   id: string
@@ -40,6 +52,10 @@ export interface CameraInfo {
   /** Bootstrap `featureFlags.hasLuxCheck`: the camera can report ambient light. */
   hasLuxCheck: boolean
   channels: ChannelInfo[]
+  /** `recordingSettings.mode`; "never" also covers any mode string this bridge does not know. */
+  recordingMode: RecordingMode
+  /** `ledSettings.isEnabled`: the camera's status light. */
+  statusLightEnabled: boolean
 }
 
 /** A UP Sense: contact / climate / light / battery sensor. Values are `null` when Protect has no reading. */
@@ -76,6 +92,8 @@ export interface Bootstrap {
   cameras: CameraInfo[]
   /** Absent means "no sensors" (kept optional so camera-only bootstraps stay valid). */
   sensors?: SensorInfo[]
+  /** Absent means "none known" (older callers and tests). */
+  liveviews?: LiveviewInfo[]
 }
 
 /** Domain events from Protect's realtime stream (mapped in protect/realtime.ts). `at` is epoch milliseconds. */
@@ -91,6 +109,8 @@ export type ProtectUpdate =
   /** A sensor was added or any exposed value changed; carries its full current state. */
   | { kind: 'sensor'; sensor: SensorInfo }
   | { kind: 'sensorRemoved'; sensorId: string }
+  /** The complete liveview list after any liveview was added, edited or removed. */
+  | { kind: 'liveviews'; liveviews: LiveviewInfo[] }
 
 export type ProtectState = 'connecting' | 'ok' | 'cooldown' | 'auth_failed' | 'unreachable'
 
@@ -129,6 +149,13 @@ export interface ProtectSource {
   snapshot(cameraId: string, width: number, height: number): Promise<Buffer>
   /** Ambient light in lux. Only for cameras with `hasLuxCheck`. One queued REST call: callers cache it. */
   lux(cameraId: string): Promise<number>
+  /**
+   * PATCH one camera's recording mode. One queued REST call; resolves when Protect accepted it. The new value reaches
+   * us as a realtime `camera` update: callers must not assume it took effect before that.
+   */
+  setRecordingMode(cameraId: string, mode: RecordingMode): Promise<void>
+  /** PATCH one camera's status light. Same contract as setRecordingMode. */
+  setStatusLight(cameraId: string, enabled: boolean): Promise<void>
   /** Release sockets and timers. */
   close(): Promise<void>
 }

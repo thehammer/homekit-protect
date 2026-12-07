@@ -445,4 +445,77 @@ describe('startApp', () => {
       })
     })
   })
+
+  describe('liveview scenes', () => {
+    const away = { id: 'lv-away', name: 'Protect-Away', cameraIds: [loftG3Instant.id] }
+    const garage = { id: 'lv-garage', name: 'Protect-Garage', cameraIds: [g5Pro.id] }
+    const sceneNames = (app: App) => app.bridge.sceneAccessories().map((a) => a.displayName).sort()
+
+    it('exposes scene accessories for the liveviews in the bootstrap', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro], liveviews: [away, garage, { id: 'x', name: 'Default', cameraIds: [] }] } })
+      const app = await launch({ source })
+      assert.equal(app.bridge.sceneAccessories().length, 2)
+      assert.ok(sceneNames(app).includes('Protect-Garage'))
+    })
+
+    it('exposes no scenes when the bootstrap has no liveviews', async () => {
+      const app = await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant] } }) })
+      assert.equal(app.bridge.sceneAccessories().length, 0)
+    })
+
+    it('applies a liveview change from Protect while running, without a restart', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant], liveviews: [away] } })
+      const app = await launch({ source })
+      assert.equal(app.bridge.sceneAccessories().length, 1)
+      source.emitUpdate({ kind: 'liveviews', liveviews: [away, garage] })
+      assert.equal(app.bridge.sceneAccessories().length, 2)
+    })
+
+    it('still shows the scenes after a restart while Protect is down', async () => {
+      const config = makeConfig()
+      const first = await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro], liveviews: [away, garage] } }), config })
+      await first.stop()
+
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config })
+      assert.equal(app.report().protect.state, 'unreachable')
+      assert.equal(app.bridge.sceneAccessories().length, 2)
+      for (const accessory of app.bridge.sceneAccessories()) {
+        const characteristic = (accessory.getService(Service.Switch) ?? accessory.getService(Service.SecuritySystem)!).getCharacteristic(
+          accessory.getService(Service.Switch) ? Characteristic.On : Characteristic.SecuritySystemCurrentState,
+        )
+        await assert.rejects(characteristic.handleGetRequest(), isServiceCommunicationFailure)
+      }
+    })
+
+    it('caches liveview changes that arrive while running', async () => {
+      const config = makeConfig()
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro], liveviews: [away] } })
+      const first = await launch({ source, config })
+      source.emitUpdate({ kind: 'liveviews', liveviews: [away, garage] })
+      await first.stop()
+
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config })
+      assert.equal(app.bridge.sceneAccessories().length, 2)
+    })
+
+    it('reads an older cache without liveviews as "no scenes"', async () => {
+      const config = makeConfig()
+      mkdirSync(config.dataDir, { recursive: true })
+      writeFileSync(join(config.dataDir, 'cameras.json'), JSON.stringify({ cameras: [loftG3Instant] }))
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config })
+      assert.equal(app.report().accessories, 1)
+      assert.equal(app.bridge.sceneAccessories().length, 0)
+    })
+
+    it('recovers cleanly: scenes come from Protect once it is back, without duplicates', async () => {
+      const config = makeConfig()
+      const first = await launch({ source: mockSource({ bootstrap: { cameras: [loftG3Instant], liveviews: [away] } }), config })
+      await first.stop()
+      const source = mockSource({ bootstrap: unreachableError() })
+      const app = await launch({ source, config })
+      source.setBootstrap({ cameras: [loftG3Instant], liveviews: [away, { id: 'lv-g', name: 'Protect-Porch', cameraIds: [loftG3Instant.id] }] })
+      await waitFor(() => app.report().protect.state === 'ok', { what: 'recovery' })
+      assert.equal(app.bridge.sceneAccessories().length, 2)
+    })
+  })
 })

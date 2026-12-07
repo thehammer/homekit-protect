@@ -4,7 +4,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRealtimeMapper } from '../protect/realtime.ts'
-import type { CameraInfo, ProtectUpdate } from '../protect/types.ts'
+import type { CameraInfo, LiveviewInfo, ProtectUpdate } from '../protect/types.ts'
 import { g5Pro, loftG3Instant, recordingLog } from './helpers.ts'
 import type { RecordingLog } from './helpers.ts'
 
@@ -13,7 +13,7 @@ const AT = 1_780_000_000_000
 function setup(cameras: CameraInfo[] = [loftG3Instant, g5Pro]) {
   const store = new Map(cameras.map((c) => [c.id, c]))
   const log: RecordingLog = recordingLog()
-  const map = createRealtimeMapper({ camera: (id) => store.get(id), sensor: () => undefined, log })
+  const map = createRealtimeMapper({ camera: (id) => store.get(id), sensor: () => undefined, liveviews: () => [], log })
   return {
     map,
     log,
@@ -208,6 +208,56 @@ describe('createRealtimeMapper', () => {
       assert.equal(t.map({ kind: 'motionDetected' }), null)
       const update = t.map({ kind: 'motionDetected', cameraId: loftG3Instant.id, eventId: 'e', at: AT })
       assert.deepEqual(update, { kind: 'motion', cameraId: loftG3Instant.id, detected: true, at: AT })
+    })
+  })
+
+  describe('liveview events', () => {
+    const away: LiveviewInfo = { id: 'lv1', name: 'Protect-Away', cameraIds: [loftG3Instant.id] }
+    const garage: LiveviewInfo = { id: 'lv2', name: 'Protect-Garage', cameraIds: [g5Pro.id] }
+
+    function withLiveviews(initial: LiveviewInfo[]) {
+      let current = initial
+      const map = createRealtimeMapper({ camera: () => undefined, sensor: () => undefined, liveviews: () => current, log: recordingLog() })
+      return {
+        map,
+        set(next: LiveviewInfo[]) {
+          current = next
+        },
+      }
+    }
+
+    for (const kind of ['deviceAdded', 'devicePatched', 'deviceRemoved']) {
+      it(`${kind} yields the complete current liveview list`, () => {
+        const t = withLiveviews([away, garage])
+        assert.deepEqual(t.map({ kind, modelKey: 'liveview', id: 'lv1' }), { kind: 'liveviews', liveviews: [away, garage] })
+      })
+    }
+
+    it('reflects a removal by reporting the list without the liveview', () => {
+      const t = withLiveviews([away, garage])
+      t.map({ kind: 'deviceAdded', modelKey: 'liveview', id: 'lv2' })
+      t.set([away])
+      assert.deepEqual(t.map({ kind: 'deviceRemoved', modelKey: 'liveview', id: 'lv2' }), { kind: 'liveviews', liveviews: [away] })
+    })
+
+    it('stays quiet when the list is unchanged since the last report', () => {
+      const t = withLiveviews([away])
+      assert.ok(t.map({ kind: 'devicePatched', modelKey: 'liveview', id: 'lv1' }))
+      assert.equal(t.map({ kind: 'devicePatched', modelKey: 'liveview', id: 'lv1' }), null)
+    })
+
+    it('reports again once the list changes', () => {
+      const t = withLiveviews([away])
+      t.map({ kind: 'devicePatched', modelKey: 'liveview', id: 'lv1' })
+      t.set([away, garage])
+      assert.deepEqual(t.map({ kind: 'devicePatched', modelKey: 'liveview', id: 'lv2' }), { kind: 'liveviews', liveviews: [away, garage] })
+    })
+
+    it('does not warn about a liveview event', () => {
+      const log = recordingLog()
+      const map = createRealtimeMapper({ camera: () => undefined, sensor: () => undefined, liveviews: () => [away], log })
+      map({ kind: 'deviceAdded', modelKey: 'liveview', id: 'lv1' })
+      assert.equal(log.messages.warn.length, 0)
     })
   })
 })

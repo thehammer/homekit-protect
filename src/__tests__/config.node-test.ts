@@ -225,4 +225,38 @@ describe('loadConfig', () => {
       configErrorMessage(() => loadConfig(validEnv(), ['Loft']))
     })
   })
+
+  describe('liveview scenes and camera controls (W5)', () => {
+    it('defaults liveviewPrefix to "Protect-" and sceneOnMode to "detections"', () => {
+      const config = loadConfig(validEnv())
+      assert.equal(config.file.liveviewPrefix, 'Protect-')
+      assert.equal(config.file.sceneOnMode, 'detections')
+    })
+
+    it('accepts a custom prefix and sceneOnMode "always"', () => {
+      const config = loadConfig(validEnv(), { liveviewPrefix: 'Scene-', sceneOnMode: 'always' })
+      assert.equal(config.file.liveviewPrefix, 'Scene-')
+      assert.equal(config.file.sceneOnMode, 'always')
+    })
+
+    it('rejects sceneOnMode "never" (arming must not disarm)', () => {
+      configErrorMessage(() => loadConfig(validEnv(), { sceneOnMode: 'never' }))
+    })
+
+    it('rejects an unknown sceneOnMode and an empty prefix', () => {
+      configErrorMessage(() => loadConfig(validEnv(), { sceneOnMode: 'sometimes' }))
+      configErrorMessage(() => loadConfig(validEnv(), { liveviewPrefix: '' }))
+    })
+
+    it('parses per-camera recordingSwitches and statusLightSwitch', () => {
+      const config = loadConfig(validEnv(), { cameras: { Loft: { recordingSwitches: true, statusLightSwitch: true }, Den: {} } })
+      assert.equal(config.file.cameras.Loft!.recordingSwitches, true)
+      assert.equal(config.file.cameras.Loft!.statusLightSwitch, true)
+      assert.equal(config.file.cameras.Den!.recordingSwitches, undefined)
+    })
+
+    it('rejects per-camera control flags that are not booleans', () => {
+      configErrorMessage(() => loadConfig(validEnv(), { cameras: { Loft: { recordingSwitches: 'yes' } } }))
+    })
+  })
 })

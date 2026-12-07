@@ -12,13 +12,29 @@ export interface FileConfig {
   /** Camera names (case-insensitive), MACs or Protect ids to expose. Absent or empty = expose everything. */
   enabledDevices?: string[]
   /** Per-camera overrides, keyed by camera name. */
-  cameras: Record<string, { hidden?: boolean; maxWidth?: number; forceTranscode?: boolean; motionSwitch?: boolean }>
+  cameras: Record<
+    string,
+    {
+      hidden?: boolean
+      maxWidth?: number
+      forceTranscode?: boolean
+      motionSwitch?: boolean
+      /** Opt-in (writes to Protect): three switches, Always / Detections / Never, for the camera's recording mode. */
+      recordingSwitches?: boolean
+      /** Opt-in (writes to Protect): a switch for the camera's status light. */
+      statusLightSwitch?: boolean
+    }
+  >
   /** Expose a per-camera "Motion Events" switch that turns HomeKit motion/occupancy events on and off. Per-camera `motionSwitch` overrides. */
   motionSwitch: boolean
   /** Fallback: a motion or smart-detect sensor clears this long after the last event if Protect never says the motion ended. */
   motionResetSeconds: number
   /** The occupancy sensor clears this long after the last motion or smart detect (HBUP default: 300). */
   occupancyTimeoutSeconds: number
+  /** Q3 (a): only liveviews whose name starts with this become scenes ("Protect-Away|Home|Night|Off" = one security system, any other = a switch). */
+  liveviewPrefix: string
+  /** The recording mode a scene "on" / armed state writes to its cameras ("off" always writes "never"). */
+  sceneOnMode: 'always' | 'detections'
   /** B6: hard cap on concurrent libx264 transcodes. */
   maxTranscodes: number
 }
@@ -59,12 +75,16 @@ const fileSchema = z.object({
         maxWidth: z.number().int().positive().optional(),
         forceTranscode: z.boolean().optional(),
         motionSwitch: z.boolean().optional(),
+        recordingSwitches: z.boolean().optional(),
+        statusLightSwitch: z.boolean().optional(),
       }),
     )
     .default({}),
   motionSwitch: z.boolean().default(false),
   motionResetSeconds: z.number().positive().default(30),
   occupancyTimeoutSeconds: z.number().positive().default(300),
+  liveviewPrefix: z.string().min(1).default('Protect-'),
+  sceneOnMode: z.enum(['always', 'detections']).default('detections'),
   maxTranscodes: z.number().int().min(0).default(4),
 })
 
@@ -99,6 +119,8 @@ export function loadConfig(env: Record<string, string | undefined>, file?: unkno
       ...(f.enabledDevices !== undefined && { enabledDevices: f.enabledDevices }),
       cameras: f.cameras,
       maxTranscodes: f.maxTranscodes,
+      liveviewPrefix: f.liveviewPrefix,
+      sceneOnMode: f.sceneOnMode,
       motionSwitch: f.motionSwitch,
       motionResetSeconds: f.motionResetSeconds,
       occupancyTimeoutSeconds: f.occupancyTimeoutSeconds,

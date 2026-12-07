@@ -38,7 +38,7 @@ describe('realtime mapper: sensors', () => {
   function setup() {
     const store = new Map<string, SensorInfo>([[basementWest.id, basementWest]])
     const log = recordingLog()
-    const map = createRealtimeMapper({ camera: () => undefined, sensor: (id) => store.get(id), log })
+    const map = createRealtimeMapper({ camera: () => undefined, sensor: (id) => store.get(id), liveviews: () => [], log })
     return { map, store, log }
   }
   const patched = (id: string) => ({ kind: 'devicePatched', modelKey: 'sensor', id, patch: { isOpened: true } })

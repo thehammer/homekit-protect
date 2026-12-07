@@ -244,4 +244,65 @@ describe('UnifiProtectSource realtime updates', () => {
       await assert.rejects(source.lux(g5Pro.id), /lux endpoint exploded/)
     })
   })
+
+  describe('liveviews and W5 camera fields', () => {
+    const view = (id: string, name: string, ...slots: string[][]) => ({ id, name, slots: slots.map((cameras) => ({ cameras })) })
+
+    it('bootstrap includes the liveviews with their cameras flattened and de-duplicated', async () => {
+      const { client, source } = setup()
+      client.liveviews.push(view('lv1', 'Protect-Away', [loftG3Instant.id, g5Pro.id], [loftG3Instant.id]), view('lv2', 'Default', []))
+      const { liveviews } = await source.bootstrap()
+      assert.deepEqual(liveviews, [
+        { id: 'lv1', name: 'Protect-Away', cameraIds: [loftG3Instant.id, g5Pro.id] },
+        { id: 'lv2', name: 'Default', cameraIds: [] },
+      ])
+    })
+
+    it('bootstrap carries each camera recording mode and status light', async () => {
+      const { source } = setup([
+        { ...loftG3Instant, recordingMode: 'always', statusLightEnabled: true },
+        { ...g5Pro, recordingMode: 'never', statusLightEnabled: false },
+      ])
+      const { cameras } = await source.bootstrap()
+      const loft = cameras.find((c) => c.id === loftG3Instant.id)!
+      const driveway = cameras.find((c) => c.id === g5Pro.id)!
+      assert.equal(loft.recordingMode, 'always')
+      assert.equal(loft.statusLightEnabled, true)
+      assert.equal(driveway.recordingMode, 'never')
+      assert.equal(driveway.statusLightEnabled, false)
+    })
+
+    it('maps a recording mode it does not know to "never"', async () => {
+      const { client, source } = setup()
+      client.camera(loftG3Instant.id)!.config.recordingSettings.mode = 'schedule'
+      const { cameras } = await source.bootstrap()
+      assert.equal(cameras.find((c) => c.id === loftG3Instant.id)!.recordingMode, 'never')
+    })
+
+    it('setRecordingMode patches the camera recordingSettings.mode', async () => {
+      const { client, source } = await connected()
+      await source.setRecordingMode(loftG3Instant.id, 'always')
+      assert.deepEqual(client.camera(loftG3Instant.id)!.updates, [{ recordingSettings: { mode: 'always' } }])
+      assert.deepEqual(client.camera(g5Pro.id)!.updates, [])
+    })
+
+    it('setStatusLight patches the camera ledSettings.isEnabled', async () => {
+      const { client, source } = await connected()
+      await source.setStatusLight(loftG3Instant.id, false)
+      assert.deepEqual(client.camera(loftG3Instant.id)!.updates, [{ ledSettings: { isEnabled: false } }])
+    })
+
+    it('a write to a camera Protect does not know rejects', async () => {
+      const { source } = await connected()
+      await assert.rejects(source.setRecordingMode('no-such-camera', 'never'))
+    })
+
+    it('a liveview change event produces a liveviews update with the complete list', async () => {
+      const { client, updates } = await connected()
+      client.liveviews.push(view('lv1', 'Protect-Away', [loftG3Instant.id]))
+      client.push({ kind: 'deviceAdded', modelKey: 'liveview', id: 'lv1' })
+      await waitFor(() => updates.length === 1, { what: 'the liveviews update' })
+      assert.deepEqual(updates[0], { kind: 'liveviews', liveviews: [{ id: 'lv1', name: 'Protect-Away', cameraIds: [loftG3Instant.id] }] })
+    })
+  })
 })

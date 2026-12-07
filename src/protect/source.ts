@@ -1,13 +1,24 @@
 import { ProtectAuthError, ProtectAuthorizationError, ProtectClient } from 'unifi-protect'
-import type { Camera, ConnectOptions, ConnectionState, Sensor } from 'unifi-protect'
+import type { Camera, ConnectOptions, ConnectionState, ProtectNvrLiveviewConfig, Sensor } from 'unifi-protect'
 import type { Config } from '../config.ts'
 import { errorMessage } from '../errors.ts'
 import { createGatedAgent } from './gated-dispatcher.ts'
 import { LoginGate, LoginRefusedError } from './login-gate.ts'
 import { createRealtimeMapper } from './realtime.ts'
 import { SerialQueue } from './queue.ts'
-import { ProtectUnavailableError, silentLog } from './types.ts'
-import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectState, ProtectStatus, ProtectUpdate, SensorInfo } from './types.ts'
+import { ProtectUnavailableError, RECORDING_MODES, silentLog } from './types.ts'
+import type {
+  Bootstrap,
+  CameraInfo,
+  LiveviewInfo,
+  Log,
+  ProtectSource,
+  ProtectState,
+  ProtectStatus,
+  ProtectUpdate,
+  RecordingMode,
+  SensorInfo,
+} from './types.ts'
 
 export type { Bootstrap, CameraInfo, ProtectSource, ProtectStatus, ProtectUpdate } from './types.ts'
 
@@ -65,7 +76,11 @@ export class UnifiProtectSource implements ProtectSource {
 
   async bootstrap(): Promise<Bootstrap> {
     const client = await this.#queue.run(() => this.#ensureClient())
-    return { cameras: client.cameras.map(toCameraInfo), sensors: client.sensors.map(toSensorInfo) }
+    return {
+      cameras: client.cameras.map(toCameraInfo),
+      sensors: client.sensors.map(toSensorInfo),
+      liveviews: client.liveviews.map(toLiveviewInfo),
+    }
   }
 
   async rtspUrl(cameraId: string, channelId: number): Promise<string> {
@@ -90,6 +105,16 @@ export class UnifiProtectSource implements ProtectSource {
   async lux(cameraId: string): Promise<number> {
     const camera = this.#camera(cameraId)
     return this.#queue.run(() => camera.lux())
+  }
+
+  async setRecordingMode(cameraId: string, mode: RecordingMode): Promise<void> {
+    const camera = this.#camera(cameraId)
+    await this.#queue.run(() => camera.update({ recordingSettings: { mode } }))
+  }
+
+  async setStatusLight(cameraId: string, enabled: boolean): Promise<void> {
+    const camera = this.#camera(cameraId)
+    await this.#queue.run(() => camera.update({ ledSettings: { isEnabled: enabled } }))
   }
 
   async close(): Promise<void> {
@@ -178,6 +203,7 @@ export class UnifiProtectSource implements ProtectSource {
         const sensor = client.sensor(id)
         return sensor ? toSensorInfo(sensor) : undefined
       },
+      liveviews: () => client.liveviews.map(toLiveviewInfo),
       log: this.#log,
     })
     void (async () => {
@@ -232,6 +258,8 @@ export function toCameraInfo(camera: Camera): CameraInfo {
     smartDetectTypes: [...(c.featureFlags.smartDetectTypes ?? [])],
     hasTamperDetection: c.featureFlags.hasTamperDetection === true,
     hasLuxCheck: c.featureFlags.hasLuxCheck === true,
+    recordingMode: toRecordingMode(c.recordingSettings?.mode),
+    statusLightEnabled: c.ledSettings?.isEnabled === true,
     channels: c.channels.map((ch) => ({
       id: ch.id,
       width: ch.width,
@@ -264,4 +292,14 @@ export function toSensorInfo(sensor: Sensor): SensorInfo {
     batteryLow: c.batteryStatus?.isLow === true,
     tamperedAt: c.tamperingDetectedAt ?? null,
   }
+}
+
+/** Anything Protect reports that we do not model (older firmware's "motion", "schedule", ...) is treated as "never". */
+function toRecordingMode(mode: string | undefined): RecordingMode {
+  return RECORDING_MODES.find((m) => m === mode) ?? 'never'
+}
+
+export function toLiveviewInfo(liveview: ProtectNvrLiveviewConfig): LiveviewInfo {
+  const cameraIds = [...new Set(liveview.slots.flatMap((slot) => slot.cameras))]
+  return { id: liveview.id, name: liveview.name, cameraIds }
 }

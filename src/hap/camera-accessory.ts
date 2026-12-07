@@ -21,6 +21,8 @@ import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import type { PortAllocator } from '../media/ports.ts'
 import type { SnapshotCache } from '../protect/snapshot-cache.ts'
 import type { CameraInfo, Log, ProtectSource, ProtectUpdate } from '../protect/types.ts'
+import { CameraControls } from './camera-controls.ts'
+import type { ControlSettings } from './camera-controls.ts'
 import { CameraSensors } from './camera-sensors.ts'
 import type { SensorSettings } from './camera-sensors.ts'
 import type { MotionSwitchStore } from './motion-switch-store.ts'
@@ -33,6 +35,7 @@ export interface CameraAccessoryDeps {
   snapshots: SnapshotCache
   motionSwitchStore: MotionSwitchStore
   sensorSettings: SensorSettings
+  controlSettings: ControlSettings
   options?: StreamDelegateDeps['options']
   log?: Log
 }
@@ -69,6 +72,7 @@ export class CameraAccessory {
   #info: CameraInfo
   #protectFault = false
   readonly #sensors: CameraSensors
+  readonly #controls: CameraControls
   #controller: CameraController | undefined
 
   constructor(info: CameraInfo, deps: CameraAccessoryDeps) {
@@ -95,6 +99,12 @@ export class CameraAccessory {
       isFaulted: () => this.faulted,
       ...(deps.log !== undefined && { log: deps.log }),
     })
+    this.#controls = new CameraControls(this.accessory, info, {
+      source: deps.source,
+      settings: deps.controlSettings,
+      isFaulted: () => this.faulted,
+      ...(deps.log !== undefined && { log: deps.log }),
+    })
   }
 
   get info(): CameraInfo {
@@ -110,6 +120,7 @@ export class CameraAccessory {
     this.#info = info
     this.#writeInformation()
     this.#sensors.reconcile(info)
+    this.#controls.reconcile(info)
     if (wasFaulted !== this.faulted) this.#announceFault()
   }
 
@@ -160,7 +171,7 @@ export class CameraAccessory {
       // Pushes the error (or, on recovery, the current value) to subscribed Home app clients.
       status.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : status.value)
     }
-    for (const characteristic of this.#sensors.faultCharacteristics()) {
+    for (const characteristic of [...this.#sensors.faultCharacteristics(), ...this.#controls.faultCharacteristics()]) {
       characteristic.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : characteristic.value)
     }
   }

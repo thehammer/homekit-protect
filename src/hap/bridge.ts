@@ -7,8 +7,17 @@ import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import { TranscodeBudget } from '../media/stream-delegate.ts'
 import { SnapshotCache } from '../protect/snapshot-cache.ts'
 import { silentLog } from '../protect/types.ts'
-import type { CameraInfo, Log, ProtectSource, ProtectStatus, ProtectUpdate, SensorInfo } from '../protect/types.ts'
+import type {
+  CameraInfo,
+  LiveviewInfo,
+  Log,
+  ProtectSource,
+  ProtectStatus,
+  ProtectUpdate,
+  SensorInfo,
+} from '../protect/types.ts'
 import { CameraAccessory } from './camera-accessory.ts'
+import { LiveviewAccessories } from './liveview-accessories.ts'
 import { MotionSwitchStore } from './motion-switch-store.ts'
 import { SensorAccessory } from './sensor-accessory.ts'
 
@@ -24,6 +33,8 @@ export interface ProtectBridge {
   syncSensors(sensors: SensorInfo[]): void
   /** Every sensor the bridge was told about. */
   knownSensors(): SensorInfo[]
+  /** Replaces the known liveview list and reconciles scene accessories (security system, switches) with it. */
+  syncLiveviews(liveviews: LiveviewInfo[]): void
   /** Applies one realtime update: device changes reconcile accessories, motion/smart/tamper reach the sensors. */
   applyUpdate(update: ProtectUpdate): void
   /** Every camera the bridge was told about, exposed or not. */
@@ -33,6 +44,9 @@ export interface ProtectBridge {
   unpublish(): Promise<void>
   cameraAccessories(): Accessory[]
   sensorAccessories(): Accessory[]
+  /** The liveview scene accessories currently on the bridge. */
+  sceneAccessories(): Accessory[]
+  knownLiveviews(): LiveviewInfo[]
   activeStreams(): number
   isPaired(): boolean
 }
@@ -80,6 +94,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
   const sensors = new Map<string, SensorAccessory>() // keyed by MAC
   let known: CameraInfo[] = []
   let knownSensorList: SensorInfo[] = []
+  let knownLiveviews: LiveviewInfo[] = []
   let protectFault = false // the app mirrors source.status() into setStatus() before publishing
 
   const exposed = (camera: CameraInfo): boolean => {
@@ -105,6 +120,10 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       transcodes,
       snapshots,
       motionSwitchStore,
+      controlSettings: {
+        recordingSwitches: override?.recordingSwitches ?? false,
+        statusLightSwitch: override?.statusLightSwitch ?? false,
+      },
       sensorSettings: {
         motionSwitch: override?.motionSwitch ?? config.file.motionSwitch,
         motionResetMs: config.file.motionResetSeconds * 1000,
@@ -117,6 +136,16 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       },
     })
   }
+
+  const scenes = new LiveviewAccessories({
+    source,
+    cameras: () => known,
+    prefix: config.file.liveviewPrefix,
+    onMode: config.file.sceneOnMode,
+    add: (accessory) => bridge.addBridgedAccessory(accessory),
+    remove: (accessory) => bridge.removeBridgedAccessory(accessory),
+    log,
+  })
 
   /** Makes the accessories match `known` (filtered by the allowlist / hidden flags): add, update, remove. */
   const reconcile = (): void => {
@@ -142,6 +171,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       cameras.delete(mac)
       log.info(`removed camera "${camera.info.name}"`)
     }
+    scenes.refresh() // scene state is derived from the cameras' recording modes
   }
 
   /** Makes the sensor accessories match `knownSensorList`: add, update, remove. */
@@ -187,6 +217,11 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       return [...knownSensorList]
     },
 
+    syncLiveviews(list) {
+      knownLiveviews = [...list]
+      scenes.sync(knownLiveviews)
+    },
+
     applyUpdate(update) {
       switch (update.kind) {
         case 'sensor':
@@ -195,6 +230,9 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
         case 'sensorRemoved':
           knownSensorList = knownSensorList.filter((s) => s.id !== update.sensorId)
           return reconcileSensors()
+        case 'liveviews':
+          knownLiveviews = [...update.liveviews]
+          return scenes.sync(knownLiveviews)
         case 'camera':
           known = known.map((c) => (c.id === update.camera.id ? update.camera : c))
           return reconcile()
@@ -209,6 +247,14 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       }
     },
 
+    knownLiveviews() {
+      return [...knownLiveviews]
+    },
+
+    sceneAccessories() {
+      return scenes.accessories()
+    },
+
     knownCameras() {
       return [...known]
     },
@@ -217,6 +263,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       protectFault = status.state !== 'ok'
       for (const camera of cameras.values()) camera.setProtectFault(protectFault)
       for (const sensor of sensors.values()) sensor.setProtectFault(protectFault)
+      scenes.setProtectFault(protectFault)
     },
 
     async publish() {

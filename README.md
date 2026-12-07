@@ -34,6 +34,8 @@ src/protect/realtime.ts       unifi-protect realtime events -> domain ProtectUpd
 src/hap/bridge.ts             bridge + reconcile (add / rename / remove cameras without a restart), applyUpdate()
 src/hap/camera-accessory.ts   one camera: streaming controller + faults
 src/hap/camera-sensors.ts     motion, occupancy, smart-detect, motion switch, tamper, ambient light
+src/hap/camera-controls.ts    opt-in recording-mode and status-light switches (W5)
+src/hap/liveview-accessories.ts  liveview scenes: security system + switches (W5)
 src/hap/motion-switch-store.ts  persisted "Motion Events" switch state (/data/motion-switch.json)
 src/media/channel-select.ts   B6 channel choice (pure)
 src/media/ffmpeg-args.ts      SRTP ffmpeg arguments (pure)
@@ -75,7 +77,8 @@ Environment (see `.env.example`): `PROTECT_HOST`, `HOMEKIT_PROTECT_USERNAME`, `H
 `DATA_DIR` (`/data`).
 
 `config/homekit-protect.json` (mounted read-only): `enabledDevices` (camera names, MACs or Protect ids; empty/absent
-exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch}`,
+exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch,recordingSwitches,statusLightSwitch}`,
+`liveviewPrefix` (default `Protect-`), `sceneOnMode` (`detections` default, or `always`),
 `maxTranscodes` (default 2), `motionSwitch` (default false), `motionResetSeconds` (default 30),
 `occupancyTimeoutSeconds` (default 300).
 
@@ -113,6 +116,29 @@ expose are dropped).
 No reading from Protect (`null`) keeps the last value. An offline sensor, or Protect being unavailable, fails every read
 with a communication error ("No Response"). Sensors are in the offline cache (`cameras.json`) so a restart while Protect
 is down still publishes them. `enabledDevices` / `cameras.*` config filter cameras only; sensors are always exposed.
+## Liveview scenes and camera controls (W5)
+
+**Q3 is unanswered; option (a) is implemented**: the convention lives in Protect, as in homebridge-unifi-protect.
+Liveviews named `Protect-Away`, `Protect-Home`, `Protect-Night`, `Protect-Off` become ONE "Protect" security system;
+any other `Protect-<Name>` becomes a switch named `Protect-<Name>` (accessory name is the full liveview name).
+Liveviews without the prefix ("Default", "Back Yard") are ignored. To pick a different prefix, set `liveviewPrefix`;
+option (b) (an explicit name -> scene mapping in the config file) is not built.
+
+| You do in Home | Written to Protect (one PATCH per camera, in order) |
+|---|---|
+| Security system -> Away / Home / Night | `recordingSettings.mode = sceneOnMode` on the cameras of that liveview only (cameras already there are skipped) |
+| Security system -> Off | `mode = never` on the cameras of every state liveview |
+| Scene switch on / off | `sceneOnMode` / `never` on that liveview's cameras |
+
+* The first failed PATCH stops the sequence (remaining cameras are left alone) and the scene reports a fault
+  (`StatusFault` on the security system, "No Response" on a switch) until a later write succeeds or Protect shows the
+  requested state. Scenes never write while Protect is unavailable.
+* Shown state comes from the cameras' realtime config, never from the request: a scene is "on" when every camera in its
+  liveview records (`mode != never`).
+* Liveviews added, renamed or removed in Protect reconcile live. Writes need a Protect role that can edit cameras (Q1:
+  Full Management).
+* Per camera, opt in with `cameras.<name>.recordingSwitches` (three exclusive switches: Always / Detections / Never) and
+  `statusLightSwitch`. Both default off because they write to Protect.
 
 ## Assumptions and open measurements (W2)
 

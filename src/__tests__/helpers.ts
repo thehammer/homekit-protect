@@ -33,6 +33,7 @@ import type {
   CameraInfo,
   ChannelInfo,
   Log,
+  RecordingMode,
   ProtectSource,
   ProtectStatus,
   ProtectUpdate,
@@ -143,6 +144,8 @@ export function makeCamera(overrides: Partial<CameraInfo> & Pick<CameraInfo, 'id
     smartDetectTypes: ['person', 'vehicle'],
     hasTamperDetection: false,
     hasLuxCheck: false,
+    recordingMode: 'detections',
+    statusLightEnabled: true,
     channels: channels(
       [
         [1920, 1080, 4_000_000],
@@ -269,6 +272,12 @@ export interface MockSource extends ProtectSource {
   snapshotCalls: Array<{ cameraId: string; width: number; height: number }>
   rtspCalls: Array<{ cameraId: string; channelId: number }>
   luxCalls: string[]
+  /** Every setRecordingMode() call, in order, including ones that were made to fail. */
+  modeCalls: Array<{ cameraId: string; mode: RecordingMode }>
+  /** Every setStatusLight() call, in order. */
+  lightCalls: Array<{ cameraId: string; enabled: boolean }>
+  /** Make recording-mode / status-light writes reject: a fixed error, or a function deciding per camera (undefined = succeed). */
+  setWriteError(err: Error | ((cameraId: string) => Error | undefined) | undefined): void
   /** What the NEXT (and later) bootstrap() calls produce. An Error makes bootstrap reject. */
   setBootstrap(result: Bootstrap | Error): void
   setRtspError(err: Error | undefined): void
@@ -294,6 +303,7 @@ export function mockSource(
   let snapshotError: Error | undefined
   let snapshotImage: Buffer | undefined
   let luxResult: number | Error = 120
+  let writeError: Error | ((cameraId: string) => Error | undefined) | undefined
   let snapshotCounter = 0
   const statusSubs = new Set<(s: ProtectStatus) => void>()
   const updateSubs = new Set<(u: ProtectUpdate) => void>()
@@ -310,6 +320,11 @@ export function mockSource(
     snapshotCalls: [],
     rtspCalls: [],
     luxCalls: [],
+    modeCalls: [],
+    lightCalls: [],
+    setWriteError(err) {
+      writeError = err
+    },
     setBootstrap(result) {
       bootstrapResult = result
     },
@@ -374,6 +389,18 @@ export function mockSource(
       await Promise.resolve()
       if (luxResult instanceof Error) throw luxResult
       return luxResult
+    },
+    async setRecordingMode(cameraId, mode) {
+      source.modeCalls.push({ cameraId, mode })
+      await Promise.resolve()
+      const err = typeof writeError === 'function' ? writeError(cameraId) : writeError
+      if (err) throw err
+    },
+    async setStatusLight(cameraId, enabled) {
+      source.lightCalls.push({ cameraId, enabled })
+      await Promise.resolve()
+      const err = typeof writeError === 'function' ? writeError(cameraId) : writeError
+      if (err) throw err
     },
     async close() {
       source.closeCalls++
@@ -620,7 +647,10 @@ export interface FakeLibCamera {
     hasSpeaker: boolean
     channels: ChannelInfo[]
     featureFlags: { smartDetectTypes: string[]; hasTamperDetection: boolean; hasLuxCheck: boolean }
+    recordingSettings: { mode: string }
+    ledSettings: { isEnabled: boolean }
   }
+  updates: unknown[]
   luxCalls: number
   snapshot(opts?: unknown): Promise<Buffer>
   lux(): Promise<number>
@@ -631,6 +661,7 @@ export interface FakeProtectClient {
   cameras: FakeLibCamera[]
   sensors: FakeLibSensor[]
   sensor(id: string): FakeLibSensor | undefined
+  liveviews: Array<{ id: string; name: string; slots: Array<{ cameras: string[] }> }>
   camera(id: string): FakeLibCamera | undefined
   events(opts?: { signal?: AbortSignal }): AsyncGenerator<unknown, void, undefined>
   connection: { observe(opts?: { signal?: AbortSignal }): AsyncGenerator<never, void, undefined> }
@@ -665,7 +696,10 @@ function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCa
         hasTamperDetection: info.hasTamperDetection,
         hasLuxCheck: info.hasLuxCheck,
       },
+      recordingSettings: { mode: info.recordingMode },
+      ledSettings: { isEnabled: info.statusLightEnabled },
     },
+    updates: [],
     luxCalls: 0,
     async snapshot() {
       return makeJpeg(1280, 720)
@@ -677,7 +711,9 @@ function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCa
       if (result instanceof Error) throw result
       return result
     },
-    async update() {},
+    async update(patch) {
+      camera.updates.push(patch)
+    },
   }
   return camera
 }
@@ -755,6 +791,7 @@ export function fakeProtectClient(initial: CameraInfo[] = [], initialSensors: Se
     cameras: initial.map((c) => fakeLibCamera(c, luxOf)),
     sensors: initialSensors.map(fakeLibSensor),
     sensor: (id) => client.sensors.find((s) => s.id === id),
+    liveviews: [],
     camera: (id) => client.cameras.find((c) => c.id === id),
     async *events(opts = {}) {
       const { signal } = opts

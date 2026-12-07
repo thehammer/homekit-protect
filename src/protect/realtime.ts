@@ -1,4 +1,4 @@
-import type { CameraInfo, Log, ProtectUpdate, SensorInfo } from './types.ts'
+import type { CameraInfo, LiveviewInfo, Log, ProtectUpdate, SensorInfo } from './types.ts'
 
 /*
  * Maps unifi-protect realtime events (its `TypedEvent`: motionDetected, smartDetect, devicePatched, ...) to our
@@ -12,6 +12,8 @@ export interface RealtimeContext {
   camera(id: string): CameraInfo | undefined
   /** Current (post-event) info for a sensor. */
   sensor(id: string): SensorInfo | undefined
+  /** Current (post-event) liveview list. */
+  liveviews(): LiveviewInfo[]
   log: Log
 }
 
@@ -21,6 +23,7 @@ type Fields = Record<string, unknown>
 
 export function createRealtimeMapper(ctx: RealtimeContext): RealtimeMapper {
   const lastEmitted = new Map<string, string>() // camera id -> JSON of the CameraInfo we last passed on
+  let lastLiveviews: string | undefined // JSON of the liveview list we last passed on
 
   const malformed = (why: string, event: unknown): null => {
     ctx.log.warn(`ignoring malformed realtime event (${why}): ${preview(event)}`)
@@ -56,6 +59,7 @@ export function createRealtimeMapper(ctx: RealtimeContext): RealtimeMapper {
       case 'deviceAdded':
       case 'devicePatched':
       case 'deviceRemoved': {
+        if (event.modelKey === 'liveview') return mapLiveviews()
         if (event.modelKey !== 'camera' && event.modelKey !== 'sensor') return null // chimes, the NVR: later wedges
         const id = event.id
         if (typeof id !== 'string') return malformed(`${kind} needs an id`, event)
@@ -78,6 +82,14 @@ export function createRealtimeMapper(ctx: RealtimeContext): RealtimeMapper {
     if (lastEmitted.get(id) === serialised) return null // a patch that changed nothing we expose
     lastEmitted.set(id, serialised)
     return { kind: 'sensor', sensor }
+  }
+
+  function mapLiveviews(): ProtectUpdate | null {
+    const liveviews = ctx.liveviews()
+    const serialised = JSON.stringify(liveviews)
+    if (serialised === lastLiveviews) return null
+    lastLiveviews = serialised
+    return { kind: 'liveviews', liveviews }
   }
 
   function mapCameraDevice(kind: 'deviceAdded' | 'devicePatched' | 'deviceRemoved', id: string, event: Fields): ProtectUpdate | null {
