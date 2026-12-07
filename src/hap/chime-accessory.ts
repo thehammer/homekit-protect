@@ -49,6 +49,7 @@ export class ChimeAccessory {
     this.#writeInformation()
     this.#light = this.accessory.addService(Service.Lightbulb, `${info.name} Volume`, 'volume')
     this.#light.setCharacteristic(Characteristic.Name, `${info.name} Volume`)
+    this.#light.setCharacteristic(Characteristic.ConfiguredName, `${info.name} Volume`) // iOS shows this, not Name
     this.#wireLight()
     this.#addPlaySwitch('play-chime', 'Play Chime', 'speaker')
     this.#addPlaySwitch('play-buzzer', 'Play Buzzer', 'buzzer')
@@ -139,6 +140,7 @@ export class ChimeAccessory {
   #addPlaySwitch(subtype: string, name: string, sound: 'speaker' | 'buzzer'): void {
     const service = this.accessory.addService(Service.Switch, name, subtype)
     service.setCharacteristic(Characteristic.Name, name)
+    service.setCharacteristic(Characteristic.ConfiguredName, name)
     const on = service.getCharacteristic(Characteristic.On)
     on.onGet(() => this.#read(false))
     on.onSet(async (value) => {

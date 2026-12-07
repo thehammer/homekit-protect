@@ -167,6 +167,13 @@ describe('chime accessory', () => {
       assert.equal(playService(accessory, 'play-chime').getCharacteristic(Characteristic.Name).value, 'Play Chime')
       assert.equal(playService(accessory, 'play-buzzer').getCharacteristic(Characteristic.Name).value, 'Play Buzzer')
     })
+
+    it('names each service with ConfiguredName, which is what Home shows', () => {
+      const { accessory } = rig()
+      assert.equal(playService(accessory, 'play-chime').getCharacteristic(Characteristic.ConfiguredName).value, 'Play Chime')
+      assert.equal(playService(accessory, 'play-buzzer').getCharacteristic(Characteristic.ConfiguredName).value, 'Play Buzzer')
+      assert.match(String(lightbulb(accessory)!.getCharacteristic(Characteristic.ConfiguredName).value), / Volume$/)
+    })
   })
 
   describe('reading the volume', () => {
