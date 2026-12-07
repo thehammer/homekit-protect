@@ -36,6 +36,7 @@ import type {
   ProtectSource,
   ProtectStatus,
   ProtectUpdate,
+  SensorInfo,
 } from '../protect/types.ts'
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -628,6 +629,8 @@ export interface FakeLibCamera {
 
 export interface FakeProtectClient {
   cameras: FakeLibCamera[]
+  sensors: FakeLibSensor[]
+  sensor(id: string): FakeLibSensor | undefined
   camera(id: string): FakeLibCamera | undefined
   events(opts?: { signal?: AbortSignal }): AsyncGenerator<unknown, void, undefined>
   connection: { observe(opts?: { signal?: AbortSignal }): AsyncGenerator<never, void, undefined> }
@@ -679,7 +682,69 @@ function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCa
   return camera
 }
 
-export function fakeProtectClient(initial: CameraInfo[] = []): FakeProtectClient {
+export interface FakeLibSensor {
+  id: string
+  name: string
+  isOnline: boolean
+  config: {
+    mac: string
+    marketName: string
+    type: string
+    firmwareVersion: string
+    mountType: string
+    isOpened: boolean | null
+    isMotionDetected: boolean
+    motionSettings: { isEnabled: boolean }
+    stats: { temperature: { value: number | null }; humidity: { value: number | null }; light: { value: number | null } }
+    batteryStatus: { percentage: number | null; isLow: boolean }
+    tamperingDetectedAt: number | null
+  }
+}
+
+function fakeLibSensor(info: SensorInfo): FakeLibSensor {
+  return {
+    id: info.id,
+    name: info.name,
+    isOnline: info.isOnline,
+    config: {
+      mac: info.mac,
+      marketName: info.model,
+      type: info.model,
+      firmwareVersion: info.firmware,
+      mountType: info.mountType,
+      isOpened: info.isOpened,
+      isMotionDetected: info.isMotionDetected,
+      motionSettings: { isEnabled: info.isMotionEnabled },
+      stats: { temperature: { value: info.temperature }, humidity: { value: info.humidity }, light: { value: info.light } },
+      batteryStatus: { percentage: info.batteryPercent, isLow: info.batteryLow },
+      tamperingDetectedAt: info.tamperedAt,
+    },
+  }
+}
+
+export function makeSensor(overrides: Partial<SensorInfo> & Pick<SensorInfo, 'id' | 'mac' | 'name'>): SensorInfo {
+  return {
+    model: 'UP Sense',
+    firmware: '1.4.8',
+    isOnline: true,
+    mountType: 'window',
+    isOpened: false,
+    isMotionEnabled: false,
+    isMotionDetected: false,
+    temperature: 21.5,
+    humidity: 45,
+    light: 120,
+    batteryPercent: 70,
+    batteryLow: false,
+    tamperedAt: null,
+    ...overrides,
+  }
+}
+
+export const basementWest: SensorInfo = makeSensor({ id: 'sen-west', mac: 'AA:BB:CC:00:01:01', name: 'Basement Egress - West', batteryPercent: 70 })
+export const basementEast: SensorInfo = makeSensor({ id: 'sen-east', mac: 'AA:BB:CC:00:01:02', name: 'Basement Egress - East', batteryPercent: 48 })
+
+export function fakeProtectClient(initial: CameraInfo[] = [], initialSensors: SensorInfo[] = []): FakeProtectClient {
   let luxResult: number | Error = 120
   const luxOf = () => luxResult
   const queue: unknown[] = []
@@ -688,6 +753,8 @@ export function fakeProtectClient(initial: CameraInfo[] = []): FakeProtectClient
 
   const client: FakeProtectClient = {
     cameras: initial.map((c) => fakeLibCamera(c, luxOf)),
+    sensors: initialSensors.map(fakeLibSensor),
+    sensor: (id) => client.sensors.find((s) => s.id === id),
     camera: (id) => client.cameras.find((c) => c.id === id),
     async *events(opts = {}) {
       const { signal } = opts

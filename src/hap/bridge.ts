@@ -7,9 +7,10 @@ import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import { TranscodeBudget } from '../media/stream-delegate.ts'
 import { SnapshotCache } from '../protect/snapshot-cache.ts'
 import { silentLog } from '../protect/types.ts'
-import type { CameraInfo, Log, ProtectSource, ProtectStatus, ProtectUpdate } from '../protect/types.ts'
+import type { CameraInfo, Log, ProtectSource, ProtectStatus, ProtectUpdate, SensorInfo } from '../protect/types.ts'
 import { CameraAccessory } from './camera-accessory.ts'
 import { MotionSwitchStore } from './motion-switch-store.ts'
+import { SensorAccessory } from './sensor-accessory.ts'
 
 export const BRIDGE_NAME = 'Maisie Protect'
 
@@ -19,6 +20,10 @@ export interface ProtectBridge {
   readonly bridge: Bridge
   /** Replaces the known camera list (bootstrap) and reconciles accessories with it. */
   syncCameras(cameras: CameraInfo[]): void
+  /** Replaces the known sensor list (bootstrap) and reconciles sensor accessories with it. */
+  syncSensors(sensors: SensorInfo[]): void
+  /** Every sensor the bridge was told about. */
+  knownSensors(): SensorInfo[]
   /** Applies one realtime update: device changes reconcile accessories, motion/smart/tamper reach the sensors. */
   applyUpdate(update: ProtectUpdate): void
   /** Every camera the bridge was told about, exposed or not. */
@@ -27,6 +32,7 @@ export interface ProtectBridge {
   publish(): Promise<void>
   unpublish(): Promise<void>
   cameraAccessories(): Accessory[]
+  sensorAccessories(): Accessory[]
   activeStreams(): number
   isPaired(): boolean
 }
@@ -71,7 +77,9 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
   const snapshots = new SnapshotCache()
   const motionSwitchStore = new MotionSwitchStore(join(config.dataDir, 'motion-switch.json'), log)
   const cameras = new Map<string, CameraAccessory>() // keyed by MAC
+  const sensors = new Map<string, SensorAccessory>() // keyed by MAC
   let known: CameraInfo[] = []
+  let knownSensorList: SensorInfo[] = []
   let protectFault = false // the app mirrors source.status() into setStatus() before publishing
 
   const exposed = (camera: CameraInfo): boolean => {
@@ -136,6 +144,32 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     }
   }
 
+  /** Makes the sensor accessories match `knownSensorList`: add, update, remove. */
+  const reconcileSensors = (): void => {
+    const wanted = new Map(knownSensorList.map((s) => [s.mac.toUpperCase(), s]))
+
+    for (const [mac, info] of wanted) {
+      const existing = sensors.get(mac)
+      if (existing) {
+        existing.update(info)
+        continue
+      }
+      const sensor = new SensorAccessory(info)
+      sensor.setProtectFault(protectFault)
+      sensors.set(mac, sensor)
+      bridge.addBridgedAccessory(sensor.accessory)
+      log.info(`exposing sensor "${info.name}" (${info.model}, ${info.mac})`)
+    }
+
+    for (const [mac, sensor] of [...sensors]) {
+      if (wanted.has(mac)) continue
+      sensor.dispose()
+      bridge.removeBridgedAccessory(sensor.accessory)
+      sensors.delete(mac)
+      log.info(`removed sensor "${sensor.info.name}"`)
+    }
+  }
+
   const protectBridge: ProtectBridge = {
     bridge,
 
@@ -144,8 +178,23 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
       reconcile()
     },
 
+    syncSensors(list) {
+      knownSensorList = [...list]
+      reconcileSensors()
+    },
+
+    knownSensors() {
+      return [...knownSensorList]
+    },
+
     applyUpdate(update) {
       switch (update.kind) {
+        case 'sensor':
+          knownSensorList = [...knownSensorList.filter((s) => s.id !== update.sensor.id), update.sensor]
+          return reconcileSensors()
+        case 'sensorRemoved':
+          knownSensorList = knownSensorList.filter((s) => s.id !== update.sensorId)
+          return reconcileSensors()
         case 'camera':
           known = known.map((c) => (c.id === update.camera.id ? update.camera : c))
           return reconcile()
@@ -167,6 +216,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     setStatus(status) {
       protectFault = status.state !== 'ok'
       for (const camera of cameras.values()) camera.setProtectFault(protectFault)
+      for (const sensor of sensors.values()) sensor.setProtectFault(protectFault)
     },
 
     async publish() {
@@ -176,11 +226,16 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
 
     async unpublish() {
       for (const camera of cameras.values()) camera.dispose()
+      for (const sensor of sensors.values()) sensor.dispose()
       await bridge.unpublish()
     },
 
     cameraAccessories() {
       return [...cameras.values()].map((c) => c.accessory)
+    },
+
+    sensorAccessories() {
+      return [...sensors.values()].map((s) => s.accessory)
     },
 
     activeStreams() {

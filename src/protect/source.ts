@@ -1,5 +1,5 @@
 import { ProtectAuthError, ProtectAuthorizationError, ProtectClient } from 'unifi-protect'
-import type { Camera, ConnectOptions, ConnectionState } from 'unifi-protect'
+import type { Camera, ConnectOptions, ConnectionState, Sensor } from 'unifi-protect'
 import type { Config } from '../config.ts'
 import { errorMessage } from '../errors.ts'
 import { createGatedAgent } from './gated-dispatcher.ts'
@@ -7,7 +7,7 @@ import { LoginGate, LoginRefusedError } from './login-gate.ts'
 import { createRealtimeMapper } from './realtime.ts'
 import { SerialQueue } from './queue.ts'
 import { ProtectUnavailableError, silentLog } from './types.ts'
-import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectState, ProtectStatus, ProtectUpdate } from './types.ts'
+import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectState, ProtectStatus, ProtectUpdate, SensorInfo } from './types.ts'
 
 export type { Bootstrap, CameraInfo, ProtectSource, ProtectStatus, ProtectUpdate } from './types.ts'
 
@@ -65,7 +65,7 @@ export class UnifiProtectSource implements ProtectSource {
 
   async bootstrap(): Promise<Bootstrap> {
     const client = await this.#queue.run(() => this.#ensureClient())
-    return { cameras: client.cameras.map(toCameraInfo) }
+    return { cameras: client.cameras.map(toCameraInfo), sensors: client.sensors.map(toSensorInfo) }
   }
 
   async rtspUrl(cameraId: string, channelId: number): Promise<string> {
@@ -174,6 +174,10 @@ export class UnifiProtectSource implements ProtectSource {
         const camera = client.camera(id)
         return camera ? toCameraInfo(camera) : undefined
       },
+      sensor: (id) => {
+        const sensor = client.sensor(id)
+        return sensor ? toSensorInfo(sensor) : undefined
+      },
       log: this.#log,
     })
     void (async () => {
@@ -237,5 +241,27 @@ export function toCameraInfo(camera: Camera): CameraInfo {
       isRtspEnabled: ch.isRtspEnabled,
       rtspAlias: ch.rtspAlias,
     })),
+  }
+}
+
+export function toSensorInfo(sensor: Sensor): SensorInfo {
+  const c = sensor.config
+  return {
+    id: sensor.id,
+    mac: c.mac,
+    name: sensor.name,
+    model: c.marketName ?? c.type ?? 'UP Sense',
+    firmware: c.firmwareVersion ?? 'unknown',
+    isOnline: sensor.isOnline,
+    mountType: c.mountType,
+    isOpened: c.isOpened ?? null,
+    isMotionEnabled: c.motionSettings?.isEnabled === true,
+    isMotionDetected: c.isMotionDetected === true,
+    temperature: c.stats?.temperature?.value ?? null,
+    humidity: c.stats?.humidity?.value ?? null,
+    light: c.stats?.light?.value ?? null,
+    batteryPercent: c.batteryStatus?.percentage ?? null,
+    batteryLow: c.batteryStatus?.isLow === true,
+    tamperedAt: c.tamperingDetectedAt ?? null,
   }
 }

@@ -13,7 +13,7 @@ const AT = 1_780_000_000_000
 function setup(cameras: CameraInfo[] = [loftG3Instant, g5Pro]) {
   const store = new Map(cameras.map((c) => [c.id, c]))
   const log: RecordingLog = recordingLog()
-  const map = createRealtimeMapper({ camera: (id) => store.get(id), log })
+  const map = createRealtimeMapper({ camera: (id) => store.get(id), sensor: () => undefined, log })
   return {
     map,
     log,

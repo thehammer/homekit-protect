@@ -42,8 +42,40 @@ export interface CameraInfo {
   channels: ChannelInfo[]
 }
 
+/** A UP Sense: contact / climate / light / battery sensor. Values are `null` when Protect has no reading. */
+export interface SensorInfo {
+  id: string
+  /** Device MAC (stable). HomeKit accessory UUIDs derive from this. */
+  mac: string
+  name: string
+  model: string
+  firmware: string
+  isOnline: boolean
+  /** Protect mount type: "door", "window", "garage", "leak" or "none". */
+  mountType: string
+  /** `null` until the sensor has reported a contact state. */
+  isOpened: boolean | null
+  /** Motion is enabled on the device (`motionSettings.isEnabled`). */
+  isMotionEnabled: boolean
+  isMotionDetected: boolean
+  /** Degrees Celsius. */
+  temperature: number | null
+  /** Percent relative humidity. */
+  humidity: number | null
+  /** Lux. */
+  light: number | null
+  /** 0-100. */
+  batteryPercent: number | null
+  /** Protect's own low-battery flag (`batteryStatus.isLow`). */
+  batteryLow: boolean
+  /** Epoch ms of the last tamper detection Protect knows about. */
+  tamperedAt: number | null
+}
+
 export interface Bootstrap {
   cameras: CameraInfo[]
+  /** Absent means "no sensors" (kept optional so camera-only bootstraps stay valid). */
+  sensors?: SensorInfo[]
 }
 
 /** Domain events from Protect's realtime stream (mapped in protect/realtime.ts). `at` is epoch milliseconds. */
@@ -56,6 +88,9 @@ export type ProtectUpdate =
   | { kind: 'motion'; cameraId: string; detected: boolean; at: number }
   | { kind: 'smartDetect'; cameraId: string; objectTypes: string[]; at: number }
   | { kind: 'tamper'; cameraId: string; at: number }
+  /** A sensor was added or any exposed value changed; carries its full current state. */
+  | { kind: 'sensor'; sensor: SensorInfo }
+  | { kind: 'sensorRemoved'; sensorId: string }
 
 export type ProtectState = 'connecting' | 'ok' | 'cooldown' | 'auth_failed' | 'unreachable'
 

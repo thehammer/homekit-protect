@@ -4,7 +4,7 @@ A native HomeKit bridge for UniFi Protect. One HAP bridge ("Maisie Protect"), on
 exposed as a HomeKit camera. Runs as its own container on Tokyo. This is a service, not a `PluginAction` plugin
 (HomeKit is not a REST/AI/dashboard surface), so the Three Surfaces rule does not apply to it.
 
-Status: **W2** (all cameras, motion / occupancy / smart-detect sensors, realtime sync, cached snapshots). W1 delivered the skeleton, pairing and the Loft live view.
+Status: **W4** (UP Sense window sensors) on top of **W2** (all cameras, motion / occupancy / smart-detect sensors, realtime sync, cached snapshots). W1 delivered the skeleton, pairing and the Loft live view.
 
 ## Runtime decisions
 
@@ -93,6 +93,26 @@ exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,f
 A rename in Protect changes the HomeKit names but not the accessory UUID (derived from the MAC). Cameras added to or
 removed from Protect appear and disappear without a restart. An offline camera (or Protect being unavailable) makes every
 sensor read fail with a communication error, which the Home app shows as "No Response".
+
+## Services per UP Sense (W4)
+
+One accessory per sensor in bootstrap (`src/hap/sensor-accessory.ts`), UUID from the MAC. Values come from bootstrap,
+then a realtime `devicePatched` for the sensor (mapped to a full-state `sensor` update; patches that change nothing we
+expose are dropped).
+
+| Service | When | Driven by |
+|---|---|---|
+| ContactSensor | always | `isOpened` (open = `CONTACT_NOT_DETECTED`; no report yet = closed) |
+| `StatusTampered` on the contact sensor | always | a new `tamperingDetectedAt`; clears after 60 s; an old tamper at startup is ignored |
+| TemperatureSensor | always | `stats.temperature.value` (deg C, clamped -270..100) |
+| HumiditySensor | always | `stats.humidity.value` (clamped 0..100) |
+| LightSensor | always | `stats.light.value` (lux, clamped 0.0001..100000) |
+| Battery | always | `batteryStatus.percentage` -> BatteryLevel; `batteryStatus.isLow` -> StatusLowBattery; not chargeable |
+| MotionSensor | `motionSettings.isEnabled` | `isMotionDetected`; added/removed live as the setting changes |
+
+No reading from Protect (`null`) keeps the last value. An offline sensor, or Protect being unavailable, fails every read
+with a communication error ("No Response"). Sensors are in the offline cache (`cameras.json`) so a restart while Protect
+is down still publishes them. `enabledDevices` / `cameras.*` config filter cameras only; sensors are always exposed.
 
 ## Assumptions and open measurements (W2)
 

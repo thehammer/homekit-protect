@@ -8,7 +8,7 @@ import { createHealthServer } from './health.ts'
 import type { HealthReport } from './health.ts'
 import type { FfmpegRunner } from './media/ffmpeg-runner.ts'
 import { ProtectUnavailableError, silentLog } from './protect/types.ts'
-import type { CameraInfo, Log, ProtectSource, ProtectStatus } from './protect/types.ts'
+import type { CameraInfo, Log, ProtectSource, ProtectStatus, SensorInfo } from './protect/types.ts'
 
 export interface App {
   report(): HealthReport
@@ -54,6 +54,7 @@ export async function startApp(deps: AppDeps): Promise<App> {
   let stopped = false
   let retryTimer: NodeJS.Timeout | undefined
   let known: CameraInfo[] = []
+  let knownSensors: SensorInfo[] = []
 
   const setStatus = (next: ProtectStatus): void => {
     status = next
@@ -68,7 +69,7 @@ export async function startApp(deps: AppDeps): Promise<App> {
       status: status.state === 'ok' ? 'ok' : 'degraded',
       protect: { state: status.state, cooldownSeconds },
       hap: { paired: bridge.isPaired(), port: config.homekit.port },
-      accessories: bridge.cameraAccessories().length,
+      accessories: bridge.cameraAccessories().length + bridge.sensorAccessories().length,
       activeStreams: bridge.activeStreams(),
     }
   }
@@ -81,7 +82,10 @@ export async function startApp(deps: AppDeps): Promise<App> {
     bridge.applyUpdate(update)
     if (update.kind === 'camera' || update.kind === 'cameraAdded' || update.kind === 'cameraRemoved') {
       known = bridge.knownCameras()
-      writeCache(cachePath, known, log)
+      writeCache(cachePath, known, knownSensors, log)
+    } else if (update.kind === 'sensor' || update.kind === 'sensorRemoved') {
+      knownSensors = bridge.knownSensors()
+      writeCache(cachePath, known, knownSensors, log)
     }
   })
 
@@ -122,11 +126,12 @@ export async function startApp(deps: AppDeps): Promise<App> {
     setStatus(failure)
     log.warn(`UniFi Protect unavailable (${failure.state}${failure.cooldownSeconds ? `, ${failure.cooldownSeconds}s` : ''})`)
 
-    if (!published && known.length === 0) {
+    if (!published && known.length === 0 && knownSensors.length === 0) {
       // Restarted while Protect is down: show the cameras we knew as "No Response" instead of letting Home drop them.
-      known = readCache(cachePath)
-      if (known.length > 0) {
+      ;({ cameras: known, sensors: knownSensors } = readCache(cachePath))
+      if (known.length > 0 || knownSensors.length > 0) {
         bridge.syncCameras(known)
+        bridge.syncSensors(knownSensors)
         await ensurePublished()
       }
     }
@@ -136,16 +141,21 @@ export async function startApp(deps: AppDeps): Promise<App> {
   async function attempt(): Promise<void> {
     if (stopped) return
     let cameras: CameraInfo[]
+    let sensors: SensorInfo[]
     try {
-      cameras = (await source.bootstrap()).cameras
+      const bootstrap = await source.bootstrap()
+      cameras = bootstrap.cameras
+      sensors = bootstrap.sensors ?? []
     } catch (err) {
       await handleUnavailable(err)
       return
     }
     known = cameras
+    knownSensors = sensors
     setStatus({ state: 'ok', cooldownSeconds: 0 })
     bridge.syncCameras(known)
-    writeCache(cachePath, known, log)
+    bridge.syncSensors(knownSensors)
+    writeCache(cachePath, known, knownSensors, log)
     await ensurePublished() // a failed publish is a local problem (port in use, ...), not Protect trouble: let it surface
   }
 
@@ -167,24 +177,26 @@ export async function startApp(deps: AppDeps): Promise<App> {
   }
 }
 
-function writeCache(path: string, cameras: CameraInfo[], log: Log): void {
+function writeCache(path: string, cameras: CameraInfo[], sensors: SensorInfo[], log: Log): void {
   try {
     mkdirSync(join(path, '..'), { recursive: true })
-    writeFileSync(path, JSON.stringify({ cameras }))
+    writeFileSync(path, JSON.stringify({ cameras, sensors }))
   } catch (err) {
     log.warn(`could not write camera cache ${path}: ${errorMessage(err)}`)
   }
 }
 
-function readCache(path: string): CameraInfo[] {
+function readCache(path: string): { cameras: CameraInfo[]; sensors: SensorInfo[] } {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    const cameras = (parsed as { cameras?: unknown }).cameras
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { cameras?: unknown; sensors?: unknown }
     // Caches written by W1 lack the sensor capability fields: default them rather than dropping the camera.
-    return Array.isArray(cameras)
-      ? (cameras as Partial<CameraInfo>[]).map((c) => ({ smartDetectTypes: [], hasTamperDetection: false, hasLuxCheck: false, ...c }) as CameraInfo)
+    // Caches written before W4 have no sensors.
+    const cameras = Array.isArray(parsed.cameras)
+      ? (parsed.cameras as Partial<CameraInfo>[]).map((c) => ({ smartDetectTypes: [], hasTamperDetection: false, hasLuxCheck: false, ...c }) as CameraInfo)
       : []
+    const sensors = Array.isArray(parsed.sensors) ? (parsed.sensors as SensorInfo[]) : []
+    return { cameras, sensors }
   } catch {
-    return []
+    return { cameras: [], sensors: [] }
   }
 }

@@ -1,4 +1,4 @@
-import type { CameraInfo, Log, ProtectUpdate } from './types.ts'
+import type { CameraInfo, Log, ProtectUpdate, SensorInfo } from './types.ts'
 
 /*
  * Maps unifi-protect realtime events (its `TypedEvent`: motionDetected, smartDetect, devicePatched, ...) to our
@@ -10,6 +10,8 @@ import type { CameraInfo, Log, ProtectUpdate } from './types.ts'
 export interface RealtimeContext {
   /** Current (post-event) info for a camera; the library applies an event to its store before delivering it. */
   camera(id: string): CameraInfo | undefined
+  /** Current (post-event) info for a sensor. */
+  sensor(id: string): SensorInfo | undefined
   log: Log
 }
 
@@ -54,15 +56,28 @@ export function createRealtimeMapper(ctx: RealtimeContext): RealtimeMapper {
       case 'deviceAdded':
       case 'devicePatched':
       case 'deviceRemoved': {
-        if (event.modelKey !== 'camera') return null // sensors, chimes, the NVR: later wedges
+        if (event.modelKey !== 'camera' && event.modelKey !== 'sensor') return null // chimes, the NVR: later wedges
         const id = event.id
         if (typeof id !== 'string') return malformed(`${kind} needs an id`, event)
-        return mapCameraDevice(kind, id, event)
+        return event.modelKey === 'sensor' ? mapSensorDevice(kind, id) : mapCameraDevice(kind, id, event)
       }
 
       default:
         return null // doorbellRing, buttonPressed, bootstrapLoaded, ...: valid, just not ours yet
     }
+  }
+
+  function mapSensorDevice(kind: 'deviceAdded' | 'devicePatched' | 'deviceRemoved', id: string): ProtectUpdate | null {
+    if (kind === 'deviceRemoved') {
+      lastEmitted.delete(id)
+      return { kind: 'sensorRemoved', sensorId: id }
+    }
+    const sensor = ctx.sensor(id)
+    if (!sensor) return null
+    const serialised = JSON.stringify(sensor)
+    if (lastEmitted.get(id) === serialised) return null // a patch that changed nothing we expose
+    lastEmitted.set(id, serialised)
+    return { kind: 'sensor', sensor }
   }
 
   function mapCameraDevice(kind: 'deviceAdded' | 'devicePatched' | 'deviceRemoved', id: string, event: Fields): ProtectUpdate | null {
