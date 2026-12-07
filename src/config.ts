@@ -43,6 +43,8 @@ export interface Config {
   protect: { host: string; username: string; password: string; verifyTls: boolean }
   homekit: { pin: string; username: string; port: number; bind?: string }
   healthPort: number
+  /** Broker URL (with credentials) for the status topic; absent = MQTT status publishing disabled. */
+  mqttUrl?: string
   dataDir: string
   file: FileConfig
 }
@@ -62,6 +64,10 @@ const envSchema = z.object({
   HOMEKIT_PORT: portSchema.default(51830),
   HOMEKIT_BIND: z.string().min(1).optional(),
   HEALTH_PORT: z.coerce.number().int().min(0).max(65535).default(5057),
+  // Empty (the .env.example default) means "no MQTT status topic".
+  HOMEKIT_MQTT_PASSWORD: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
+  HOMEKIT_MQTT_HOST: z.string().min(1).default('127.0.0.1'),
+  HOMEKIT_MQTT_PORT: portSchema.default(1883),
   DATA_DIR: z.string().min(1).default('/data'),
 })
 
@@ -114,6 +120,9 @@ export function loadConfig(env: Record<string, string | undefined>, file?: unkno
       ...(e.HOMEKIT_BIND !== undefined && { bind: e.HOMEKIT_BIND }),
     },
     healthPort: e.HEALTH_PORT,
+    ...(e.HOMEKIT_MQTT_PASSWORD !== undefined && {
+      mqttUrl: `mqtt://homekit:${encodeURIComponent(e.HOMEKIT_MQTT_PASSWORD)}@${e.HOMEKIT_MQTT_HOST}:${e.HOMEKIT_MQTT_PORT}`,
+    }),
     dataDir: e.DATA_DIR,
     file: {
       ...(f.enabledDevices !== undefined && { enabledDevices: f.enabledDevices }),

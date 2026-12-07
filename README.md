@@ -4,7 +4,7 @@ A native HomeKit bridge for UniFi Protect. One HAP bridge ("Maisie Protect"), on
 exposed as a HomeKit camera. Runs as its own container on Tokyo. This is a service, not a `PluginAction` plugin
 (HomeKit is not a REST/AI/dashboard surface), so the Three Surfaces rule does not apply to it.
 
-Status: **W3** (doorbell ring, doorbell message switches, UP Chime, two-way audio). W5 added liveview scenes and camera operating-mode controls; W4 the UP Sense window sensors; W2 all cameras, motion / occupancy / smart-detect sensors, realtime sync and cached snapshots; W1 the skeleton, pairing and the Loft live view.
+Status: **W6** (ops: MQTT status topic, dashboard card, watchdog, backup, cutover runbook below). **W3** (doorbell ring, doorbell message switches, UP Chime, two-way audio). W5 added liveview scenes and camera operating-mode controls; W4 the UP Sense window sensors; W2 all cameras, motion / occupancy / smart-detect sensors, realtime sync and cached snapshots; W1 the skeleton, pairing and the Loft live view.
 
 ## Runtime decisions
 
@@ -77,7 +77,8 @@ Never run this service against the real UDM from a laptop; tests use a mock `Pro
 Environment (see `.env.example`): `PROTECT_HOST`, `HOMEKIT_PROTECT_USERNAME`, `HOMEKIT_PROTECT_PASSWORD`,
 `PROTECT_VERIFY_TLS` (default false: the UDM certificate is self-signed on the LAN), `HOMEKIT_PIN` (`XXX-XX-XXX`),
 `HOMEKIT_USERNAME` (bridge id, MAC style), `HOMEKIT_PORT` (51830), `HOMEKIT_BIND` (LAN IP), `HEALTH_PORT` (5057),
-`DATA_DIR` (`/data`).
+`DATA_DIR` (`/data`), `HOMEKIT_MQTT_PASSWORD` (password of broker account `homekit`; empty disables the status topic),
+`HOMEKIT_MQTT_HOST` / `HOMEKIT_MQTT_PORT` (default `127.0.0.1` / `1883`: host network, Mosquitto's published port).
 
 `config/homekit-protect.json` (mounted read-only): `enabledDevices` (camera names, MACs or Protect ids; empty/absent
 exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch,recordingSwitches,statusLightSwitch}`,
@@ -178,3 +179,41 @@ option (b) (an explicit name -> scene mapping in the config file) is not built.
   reads an SDP on stdin (libfdk_aac decode), encodes ADTS AAC at the camera's talkback rate and pipes it to the channel.
   Nothing is opened until the user speaks. It never retries; when Protect is down it ends quietly (ffmpeg killed, socket and
   ports released) and the live view keeps playing. There is no echo cancellation.
+
+## Ops (W6)
+
+**Ports.** HAP `51830` (`HOMEKIT_PORT`, TCP + mDNS, host network), health `5057` (`GET /health`, always 200 while the process lives).
+
+**Status surfaces.**
+* `GET /health`: `{status, protect:{state,cooldownSeconds}, hap:{paired,port}, accessories, accessoriesNotResponding, activeStreams}`.
+* MQTT: the same JSON, retained, on `home/homekit/protect/status` on change and every 60 s, as broker user `homekit`
+  (`config/mosquitto.acl`: `topic write home/homekit/#`). A missing broker never affects HomeKit.
+  One-time on Tokyo: `mosquitto_passwd config/mosquitto.passwd homekit`, put the same password in `.env` as
+  `HOMEKIT_MQTT_PASSWORD`, restart `mosquitto` and `homekit-protect`.
+* Agent: `GET /api/protect/homekit` proxies `http://$LAN_IP:5057/health` (2 s timeout, `{status:"down"}` on failure);
+  the dashboard "HomeKit Protect" card reads it and refetches on the MQTT nudge.
+* Tokyo watchdog (`scripts/tokyo/tokyo-health.sh`): `homekit_mem` (FAIL > 800 MB) and `homekit_protect` (FAIL when
+  `/health` is not `ok` on two consecutive runs).
+* Backup: `scripts/backup-tokyo.sh` copies the `maisie_homekit-protect-data` volume (pairings; losing it forces a re-pair).
+
+**Deploy.** `./scripts/deploy-tokyo.sh homekit-protect`. Do not restart it together with `maisie`.
+
+**Pairing reset.** Remove "Maisie Protect" from Apple Home, `docker compose stop homekit-protect`, delete the HAP
+pairing store (`/data/persist` in the volume, e.g. `docker run --rm -v maisie_homekit-protect-data:/data alpine rm -rf /data/persist`),
+`docker compose up -d homekit-protect`, pair again with `HOMEKIT_PIN`. Keep `/data/login-state.json` (it is the login cooldown).
+
+## Cutover runbook (user-driven, ~1-2 h; plan an evening)
+
+Prerequisites: W1-W6 deployed and verified in the "Maisie Test" home; Q5 answered.
+
+1. List every Apple Home automation/scene that references the HBUP cameras, doorbell or sensors (Q5). Screenshot the
+   rooms of the 13 HBUP accessories.
+2. Remove "Maisie Protect" from the "Maisie Test" home; stop the service; delete `/data/persist` (pairing reset above); start.
+3. In Homebridge on Sapporo, **disable** (do not uninstall; keep 2 weeks as rollback) the `homebridge-unifi-protect`
+   plugin. Remove stale HBUP accessories from Apple Home if they linger.
+4. Pair "Maisie Protect" into the real home (code = `HOMEKIT_PIN`); assign rooms; rebuild automations from the list.
+5. Verify: doorbell ring on iPhone **and Apple TV**, live view on each camera, sensors, scenes, remote access over cellular.
+6. Resilience: reboot the UDM (Protect restart), then Tokyo, then Sapporo. Each time: no re-pairing, accessories recover
+   within ~2 minutes of the device coming back, and the container log shows at most one login per recovery and no
+   cooldown lockout.
+7. After 2 weeks without regressions, uninstall HBUP / Homebridge from Sapporo.

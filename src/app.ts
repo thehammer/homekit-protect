@@ -5,6 +5,8 @@ import { errorMessage } from './errors.ts'
 import { createProtectBridge } from './hap/bridge.ts'
 import type { ProtectBridge, PublishFn } from './hap/bridge.ts'
 import { createHealthServer } from './health.ts'
+import { startStatusPublisher } from './mqtt.ts'
+import type { MqttConnect, StatusPublisher } from './mqtt.ts'
 import type { HealthReport } from './health.ts'
 import type { FfmpegRunner } from './media/ffmpeg-runner.ts'
 import type { UdpSocketLike } from './media/talkback.ts'
@@ -28,6 +30,8 @@ export interface AppDeps {
   retryDelayMs?: number
   /** Test seam for the UDP socket two-way audio listens on. */
   createUdpSocket?: () => UdpSocketLike
+  /** Test seam for the MQTT client behind the status topic (used only when config.mqttUrl is set). */
+  mqttConnect?: MqttConnect
 }
 
 const CAMERA_CACHE = 'cameras.json'
@@ -76,12 +80,17 @@ export async function startApp(deps: AppDeps): Promise<App> {
       protect: { state: status.state, cooldownSeconds },
       hap: { paired: bridge.isPaired(), port: config.homekit.port },
       accessories: bridge.cameraAccessories().length + bridge.sensorAccessories().length,
+      accessoriesNotResponding: bridge.notRespondingCount(),
       activeStreams: bridge.activeStreams(),
     }
   }
 
   const health = createHealthServer(report)
   const healthPort = await health.listen(config.healthPort)
+
+  const statusPublisher: StatusPublisher | undefined = config.mqttUrl
+    ? startStatusPublisher({ url: config.mqttUrl, getReport: report, log, ...(deps.mqttConnect && { connect: deps.mqttConnect }) })
+    : undefined
 
   const unsubscribeStatus = source.onStatus((next) => setStatus(next))
   const unsubscribeUpdates = source.onUpdate((update) => {
@@ -191,6 +200,7 @@ export async function startApp(deps: AppDeps): Promise<App> {
       clearTimeout(retryTimer)
       unsubscribeStatus()
       unsubscribeUpdates()
+      await statusPublisher?.close()
       if (published) await bridge.unpublish()
       await source.close()
       await health.close()

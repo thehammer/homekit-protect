@@ -58,6 +58,8 @@ export interface ProtectBridge {
   sceneAccessories(): Accessory[]
   knownLiveviews(): LiveviewInfo[]
   activeStreams(): number
+  /** Cameras, sensors and chimes currently reporting a fault ("No Response" in Home). */
+  notRespondingCount(): number
   isPaired(): boolean
 }
 
@@ -359,6 +361,14 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     activeStreams() {
       let total = 0
       for (const camera of cameras.values()) total += camera.delegate.activeStreams
+      return total
+    },
+
+    notRespondingCount() {
+      let total = 0
+      for (const group of [cameras, sensors, chimes]) {
+        for (const accessory of group.values()) if (accessory.faulted) total++
+      }
       return total
     },
 

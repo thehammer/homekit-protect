@@ -9,6 +9,7 @@ function report(overrides: Partial<HealthReport> = {}): HealthReport {
     protect: { state: 'ok', cooldownSeconds: 0 },
     hap: { paired: true, port: 51830 },
     accessories: 3,
+    accessoriesNotResponding: 0,
     activeStreams: 1,
     ...overrides,
   }

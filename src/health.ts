@@ -7,6 +7,8 @@ export interface HealthReport {
   protect: { state: ProtectState; cooldownSeconds: number }
   hap: { paired: boolean; port: number }
   accessories: number
+  /** Accessories currently showing "No Response" in Home (Protect down, or the device itself offline). */
+  accessoriesNotResponding: number
   activeStreams: number
 }
 
