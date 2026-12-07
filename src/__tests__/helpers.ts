@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  Characteristic,
+  Service,
   AudioStreamingCodecType,
   AudioStreamingSamplerate,
   H264Level,
@@ -17,6 +19,7 @@ import {
   VideoCodecType,
 } from '@homebridge/hap-nodejs'
 import type {
+  Accessory,
   PrepareStreamRequest,
   StartStreamRequest,
   StopStreamRequest,
@@ -29,6 +32,7 @@ import type {
   Bootstrap,
   CameraInfo,
   ChannelInfo,
+  Log,
   ProtectSource,
   ProtectStatus,
   ProtectUpdate,
@@ -135,6 +139,9 @@ export function makeCamera(overrides: Partial<CameraInfo> & Pick<CameraInfo, 'id
     isOnline: true,
     videoCodec: 'h264',
     hasSpeaker: false,
+    smartDetectTypes: ['person', 'vehicle'],
+    hasTamperDetection: false,
+    hasLuxCheck: false,
     channels: channels(
       [
         [1920, 1080, 4_000_000],
@@ -170,6 +177,10 @@ export const g5Pro: CameraInfo = makeCamera({
   model: 'G5 Pro',
   firmware: '4.73.2',
   hasSpeaker: true,
+  // licensePlate is a smart-detect type Protect supports but HomeKit has no sensor for.
+  smartDetectTypes: ['person', 'vehicle', 'animal', 'licensePlate'],
+  hasTamperDetection: true,
+  hasLuxCheck: true,
   channels: channels(
     [
       [3840, 2160, 8_000_000],
@@ -205,6 +216,25 @@ export const garageG3Flex: CameraInfo = makeCamera({
   ),
 })
 
+/** A G4 Doorbell: 4:3 sensor, so its best channel (1600x1200) is not in HomeKit's standard resolution list. */
+export const frontDoorG4Doorbell: CameraInfo = makeCamera({
+  id: 'cam-frontdoor',
+  mac: 'AA:BB:CC:00:00:05',
+  name: 'Front Door',
+  model: 'G4 Doorbell',
+  firmware: '4.69.5',
+  hasSpeaker: true,
+  smartDetectTypes: ['person', 'vehicle', 'animal', 'package'],
+  channels: channels(
+    [
+      [1600, 1200, 3_000_000],
+      [1280, 960, 1_500_000],
+      [640, 480, 500_000],
+    ],
+    'doorbellalias',
+  ),
+})
+
 export const allFixtureCameras: CameraInfo[] = [loftG3Instant, g5Pro, hevcCamera, garageG3Flex]
 
 export function channelByWidth(camera: CameraInfo, width: number): ChannelInfo {
@@ -237,10 +267,15 @@ export interface MockSource extends ProtectSource {
   closeCalls: number
   snapshotCalls: Array<{ cameraId: string; width: number; height: number }>
   rtspCalls: Array<{ cameraId: string; channelId: number }>
+  luxCalls: string[]
   /** What the NEXT (and later) bootstrap() calls produce. An Error makes bootstrap reject. */
   setBootstrap(result: Bootstrap | Error): void
   setRtspError(err: Error | undefined): void
   setSnapshotError(err: Error | undefined): void
+  /** Make snapshot() return this exact image (undefined restores the default tiny non-JPEG-parsable payload). */
+  setSnapshotImage(image: Buffer | undefined): void
+  /** What lux() resolves to (default 120), or the error it rejects with. */
+  setLux(result: number | Error): void
   emitUpdate(update: ProtectUpdate): void
   emitStatus(status: ProtectStatus): void
 }
@@ -256,6 +291,8 @@ export function mockSource(
   let current: ProtectStatus = opts.status ?? { state: 'connecting', cooldownSeconds: 0 }
   let rtspError: Error | undefined
   let snapshotError: Error | undefined
+  let snapshotImage: Buffer | undefined
+  let luxResult: number | Error = 120
   let snapshotCounter = 0
   const statusSubs = new Set<(s: ProtectStatus) => void>()
   const updateSubs = new Set<(u: ProtectUpdate) => void>()
@@ -271,6 +308,7 @@ export function mockSource(
     closeCalls: 0,
     snapshotCalls: [],
     rtspCalls: [],
+    luxCalls: [],
     setBootstrap(result) {
       bootstrapResult = result
     },
@@ -279,6 +317,12 @@ export function mockSource(
     },
     setSnapshotError(err) {
       snapshotError = err
+    },
+    setSnapshotImage(image) {
+      snapshotImage = image
+    },
+    setLux(result) {
+      luxResult = result
     },
     emitUpdate(update) {
       for (const cb of [...updateSubs]) cb(update)
@@ -319,9 +363,16 @@ export function mockSource(
       source.snapshotCalls.push({ cameraId, width, height })
       await Promise.resolve()
       if (snapshotError) throw snapshotError
+      if (snapshotImage) return snapshotImage
       snapshotCounter++
       // JPEG SOI marker + a per-call payload so tests can tell responses apart.
       return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from(`snapshot-${snapshotCounter}`)])
+    },
+    async lux(cameraId) {
+      source.luxCalls.push(cameraId)
+      await Promise.resolve()
+      if (luxResult instanceof Error) throw luxResult
+      return luxResult
     },
     async close() {
       source.closeCalls++
@@ -344,12 +395,28 @@ export interface MockProcess extends FfmpegProcess {
 export interface MockRunner extends FfmpegRunner {
   readonly started: MockProcess[]
   readonly running: MockProcess[]
+  /** Every convert() call, in order. */
+  readonly convertCalls: Array<{ args: string[]; input: Buffer }>
+  /** What convert() resolves to (default: the bytes "converted"), or the error it rejects with. */
+  setConvertResult(result: Buffer | Error): void
 }
 
 export function mockRunner(): MockRunner {
   const started: MockProcess[] = []
+  const convertCalls: Array<{ args: string[]; input: Buffer }> = []
+  let convertResult: Buffer | Error = Buffer.from('converted')
   const runner: MockRunner = {
     started,
+    convertCalls,
+    setConvertResult(result) {
+      convertResult = result
+    },
+    async convert(args, input) {
+      convertCalls.push({ args: [...args], input })
+      await Promise.resolve()
+      if (convertResult instanceof Error) throw convertResult
+      return convertResult
+    },
     get running() {
       return started.filter((p) => !p.exited && p.stopCalls === 0)
     },
@@ -496,4 +563,223 @@ export function hapStatusOf(err: unknown): number | undefined {
 
 export function isServiceCommunicationFailure(err: unknown): boolean {
   return hapStatusOf(err) === HAPStatus.SERVICE_COMMUNICATION_FAILURE
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Logging
+
+export interface RecordingLog extends Log {
+  readonly messages: Record<'debug' | 'info' | 'warn' | 'error', string[]>
+}
+
+/** A Log that remembers what was written, for asserting "this was reported" without coupling to wording. */
+export function recordingLog(): RecordingLog {
+  const messages: RecordingLog['messages'] = { debug: [], info: [], warn: [], error: [] }
+  const writer = (level: keyof RecordingLog['messages']) => (message: string) => {
+    messages[level].push(message)
+  }
+  return { messages, debug: writer('debug'), info: writer('info'), warn: writer('warn'), error: writer('error') }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// JPEG fixtures. Just enough structure for a parser that walks marker segments to find the frame size.
+
+/**
+ * SOI, a JFIF APP0 segment (so a parser must skip a segment rather than assume the SOF comes first), an SOF marker
+ * carrying the dimensions, then EOI. `sof` selects baseline (0xC0) or progressive (0xC2) framing.
+ */
+export function makeJpeg(width: number, height: number, opts: { sof?: number; tag?: string } = {}): Buffer {
+  const sof = opts.sof ?? 0xc0
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00])
+  const frame = Buffer.from([
+    0xff, sof, 0x00, 0x11, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+  ])
+  const payload = Buffer.from(opts.tag ?? '')
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, frame, payload, Buffer.from([0xff, 0xd9])])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fake `unifi-protect` client (the library boundary). Enough of ProtectClient for UnifiProtectSource: a camera store,
+// a controllable realtime event stream, and a connection observer that never reports a transition.
+
+export interface FakeLibCamera {
+  id: string
+  name: string
+  isOnline: boolean
+  config: {
+    mac: string
+    name: string
+    type: string
+    marketName: string
+    firmwareVersion: string
+    videoCodec: string
+    hasSpeaker: boolean
+    channels: ChannelInfo[]
+    featureFlags: { smartDetectTypes: string[]; hasTamperDetection: boolean; hasLuxCheck: boolean }
+  }
+  luxCalls: number
+  snapshot(opts?: unknown): Promise<Buffer>
+  lux(): Promise<number>
+  update(patch?: unknown): Promise<void>
+}
+
+export interface FakeProtectClient {
+  cameras: FakeLibCamera[]
+  camera(id: string): FakeLibCamera | undefined
+  events(opts?: { signal?: AbortSignal }): AsyncGenerator<unknown, void, undefined>
+  connection: { observe(opts?: { signal?: AbortSignal }): AsyncGenerator<never, void, undefined> }
+  [Symbol.asyncDispose](): Promise<void>
+  disposeCalls: number
+  /** Deliver a realtime event as the library would AFTER applying it to its own store. */
+  push(event: unknown): void
+  /** Store mutations. Call these BEFORE push()ing the event that announces them. */
+  addCamera(info: CameraInfo): FakeLibCamera
+  removeCamera(id: string): void
+  rename(id: string, name: string): void
+  setOnline(id: string, online: boolean): void
+  setLux(result: number | Error): void
+}
+
+function fakeLibCamera(info: CameraInfo, luxOf: () => number | Error): FakeLibCamera {
+  const camera: FakeLibCamera = {
+    id: info.id,
+    name: info.name,
+    isOnline: info.isOnline,
+    config: {
+      mac: info.mac,
+      name: info.name,
+      type: info.model,
+      marketName: info.model,
+      firmwareVersion: info.firmware,
+      videoCodec: info.videoCodec,
+      hasSpeaker: info.hasSpeaker,
+      channels: info.channels.map((c) => ({ ...c })),
+      featureFlags: {
+        smartDetectTypes: [...info.smartDetectTypes],
+        hasTamperDetection: info.hasTamperDetection,
+        hasLuxCheck: info.hasLuxCheck,
+      },
+    },
+    luxCalls: 0,
+    async snapshot() {
+      return makeJpeg(1280, 720)
+    },
+    async lux() {
+      camera.luxCalls++
+      await Promise.resolve()
+      const result = luxOf()
+      if (result instanceof Error) throw result
+      return result
+    },
+    async update() {},
+  }
+  return camera
+}
+
+export function fakeProtectClient(initial: CameraInfo[] = []): FakeProtectClient {
+  let luxResult: number | Error = 120
+  const luxOf = () => luxResult
+  const queue: unknown[] = []
+  let wake: (() => void) | undefined
+  let ended = false
+
+  const client: FakeProtectClient = {
+    cameras: initial.map((c) => fakeLibCamera(c, luxOf)),
+    camera: (id) => client.cameras.find((c) => c.id === id),
+    async *events(opts = {}) {
+      const { signal } = opts
+      for (;;) {
+        if (ended || signal?.aborted) return
+        if (queue.length > 0) {
+          yield queue.shift()
+          continue
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        wake = undefined
+      }
+    },
+    connection: {
+      async *observe(opts = {}) {
+        await new Promise<void>((resolve) => {
+          if (opts.signal?.aborted) return resolve()
+          opts.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    },
+    async [Symbol.asyncDispose]() {
+      client.disposeCalls++
+      ended = true
+      wake?.()
+    },
+    disposeCalls: 0,
+    push(event) {
+      queue.push(event)
+      wake?.()
+    },
+    addCamera(info) {
+      const camera = fakeLibCamera(info, luxOf)
+      client.cameras.push(camera)
+      return camera
+    },
+    removeCamera(id) {
+      client.cameras = client.cameras.filter((c) => c.id !== id)
+    },
+    rename(id, name) {
+      const camera = client.camera(id)
+      if (!camera) throw new Error(`fake client has no camera ${id}`)
+      camera.name = name
+      camera.config.name = name
+    },
+    setOnline(id, online) {
+      const camera = client.camera(id)
+      if (!camera) throw new Error(`fake client has no camera ${id}`)
+      camera.isOnline = online
+    },
+    setLux(result) {
+      luxResult = result
+    },
+  }
+  return client
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// HomeKit-visible resolution lists. The CameraRTPStreamManagement service publishes its supported video configuration
+// as base64 TLV8; this decodes just enough of it to list the advertised [width, height, fps] tuples.
+
+function tlvEntries(buf: Buffer): Array<{ type: number; value: Buffer }> {
+  const entries: Array<{ type: number; value: Buffer }> = []
+  let previousFull = false
+  for (let i = 0; i + 1 < buf.length; ) {
+    const type = buf[i]!
+    const length = buf[i + 1]!
+    const value = buf.subarray(i + 2, i + 2 + length)
+    const last = entries[entries.length - 1]
+    // TLV8 splits values longer than 255 bytes into consecutive same-type entries.
+    if (last && previousFull && last.type === type) last.value = Buffer.concat([last.value, value])
+    else entries.push({ type, value })
+    previousFull = length === 255
+    i += 2 + length
+  }
+  return entries
+}
+
+/** The [width, height, fps] tuples a camera accessory advertises to HomeKit controllers. */
+export function advertisedVideoModes(accessory: Accessory): Array<[number, number, number]> {
+  const encoded = accessory
+    .getService(Service.CameraRTPStreamManagement)!
+    .getCharacteristic(Characteristic.SupportedVideoStreamConfiguration).value as string
+  const modes: Array<[number, number, number]> = []
+  for (const codec of tlvEntries(Buffer.from(encoded, 'base64')).filter((e) => e.type === 1)) {
+    for (const attributes of tlvEntries(codec.value).filter((e) => e.type === 3)) {
+      const fields = new Map(tlvEntries(attributes.value).map((e) => [e.type, e.value]))
+      modes.push([fields.get(1)!.readUInt16LE(0), fields.get(2)!.readUInt16LE(0), fields.get(3)!.readUInt8(0)])
+    }
+  }
+  return modes
 }

@@ -30,7 +30,7 @@ const audioTarget: SrtpTarget = {
 const copyPlan: StreamPlan = { channel: loftG3Instant.channels[1]!, mode: 'copy' }
 const transcodePlan: StreamPlan = { channel: loftG3Instant.channels[0]!, mode: 'transcode' }
 
-const video = { target: videoTarget, width: 1280, height: 720, fps: 24, maxBitrateKbps: 1234, mtu: 1316 }
+const video = { target: videoTarget, width: 1280, height: 720, fps: 24, maxBitrateKbps: 1234, mtu: 1316, profile: 2, level: 2, inputFps: 30 }
 const audio = { target: audioTarget, sampleRateKHz: 16, packetTimeMs: 30, bitrateKbps: 24, channels: 1 }
 
 function build(plan: StreamPlan, withAudio = true): string[] {
@@ -73,7 +73,7 @@ describe('buildFfmpegArgs', () => {
 
     it('applies the requested size, frame rate and bitrate', () => {
       const joined = args.join(' ')
-      assert.match(joined, /1280[x:]720/, 'requested size')
+      assert.match(joined, /min\(1280,iw\).*min\(720,ih\)/, 'fits inside the requested size, never upscaling')
       assert.match(joined, /(^|\s)-r 24(\s|$)|fps=24/, 'requested frame rate')
       assert.match(joined, /1234/, 'requested max bitrate')
     })
@@ -92,7 +92,7 @@ describe('buildFfmpegArgs', () => {
         })
 
         it('targets the controller address and port with the requested MTU', () => {
-          assert.ok(args.includes('srtp://192.168.1.50:51000?rtcpport=51000&pkt_size=1316'))
+          assert.ok(args.includes('srtp://192.168.1.50:51000?rtcpport=51000&pkt_size=1200'))
         })
 
         it('encrypts with AES_CM_128_HMAC_SHA1_80 using base64(key + salt)', () => {
@@ -191,5 +191,73 @@ describe('buildFfmpegArgs SSRC range', () => {
     const args = build(copyPlan)
     assert.ok(hasFlagValue(args, '-ssrc', '1111'))
     assert.ok(hasFlagValue(args, '-ssrc', '2222'))
+  })
+})
+
+describe('buildFfmpegArgs RTP packet sizes', () => {
+  const args = build(copyPlan)
+  const urls = args.filter((a) => a.startsWith('srtp://'))
+
+  it('caps audio RTP packets at 384 bytes so HomeKit gets one frame per packet', () => {
+    const audioUrl = urls.find((u) => u.includes(`:${audioTarget.port}?`))
+    assert.ok(audioUrl, 'audio SRTP url present')
+    assert.match(audioUrl!, /[?&]pkt_size=384(&|$)/)
+  })
+
+  it('caps video packets at 1200 bytes even when HomeKit allows a larger MTU', () => {
+    const videoUrl = urls.find((u) => u.includes(`:${videoTarget.port}?`))
+    assert.ok(videoUrl, 'video SRTP url present')
+    assert.match(videoUrl!, /[?&]pkt_size=1200(&|$)/)
+  })
+})
+
+describe('buildFfmpegArgs H.264 level cap for copied streams', () => {
+  const channel = copyPlan.channel
+  const copy = (width: number, height: number): string[] =>
+    build({ channel: { ...channel, width, height }, mode: 'copy' })
+
+  it('rewrites the declared level to 4.0 on a 1080p copy so iOS accepts level-4.1 cameras', () => {
+    const args = copy(1920, 1080)
+    assert.ok(hasFlagValue(args, '-bsf:v', 'h264_metadata=level=40'))
+    assert.ok(hasFlagValue(args, '-c:v', 'copy'), 'still a pure copy, no re-encode')
+    assert.ok(!args.includes('libx264'))
+  })
+
+  it('also covers non-16:9 channels taller than 720p (the doorbell)', () => {
+    assert.ok(hasFlagValue(copy(1600, 1200), '-bsf:v', 'h264_metadata=level=40'))
+  })
+
+  it('leaves 720p copies untouched (they are already level 3.1)', () => {
+    assert.ok(!copy(1280, 720).includes('-bsf:v'))
+  })
+
+  it('does not add the filter when transcoding (the encoder already sets level 4.0)', () => {
+    const args = build(transcodePlan)
+    assert.ok(!args.includes('-bsf:v'))
+    assert.ok(hasFlagValue(args, '-level:v', '4.0'))
+  })
+})
+
+describe('buildFfmpegArgs reference-style transcode settings', () => {
+  const args = build(transcodePlan)
+
+  it('uses the profile and level HomeKit asked for', () => {
+    assert.ok(hasFlagValue(args, '-profile:v', 'high'))
+    assert.ok(hasFlagValue(build(transcodePlan), '-level:v', '4.0'))
+    const baseline = buildFfmpegArgs({ input: INPUT, plan: transcodePlan, video: { ...video, profile: 0, level: 0 } })
+    assert.ok(hasFlagValue(baseline, '-profile:v', 'baseline'))
+    assert.ok(hasFlagValue(baseline, '-level:v', '3.1'))
+  })
+
+  it('has no B-frames, a two-second GOP, and a capped constant-quality rate', () => {
+    assert.ok(hasFlagValue(args, '-bf', '0'))
+    assert.ok(hasFlagValue(args, '-g:v', '48'))
+    assert.ok(hasFlagValue(args, '-crf', '20'))
+    assert.ok(hasFlagValue(args, '-maxrate', '1234k'))
+    assert.ok(hasFlagValue(args, '-bufsize', '2468k'))
+  })
+
+  it('flushes every RTP packet', () => {
+    assert.equal(args.filter((a) => a === '-flush_packets').length, 2)
   })
 })

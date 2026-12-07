@@ -19,6 +19,7 @@ import type { StreamPlan } from './channel-select.ts'
 import { buildFfmpegArgs } from './ffmpeg-args.ts'
 import type { FfmpegProcess, FfmpegRunner } from './ffmpeg-runner.ts'
 import type { PortAllocator } from './ports.ts'
+import { fetchSnapshot } from './snapshot.ts'
 
 /** B6: hard cap on concurrent CPU transcodes, shared by every camera. */
 export class TranscodeBudget {
@@ -98,7 +99,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
   handleSnapshotRequest(request: SnapshotRequest, callback: SnapshotRequestCallback): void {
     const camera = this.#deps.camera()
     this.#deps.snapshots
-      .get(camera.id, () => this.#deps.source.snapshot(camera.id, request.width, request.height))
+      .get(camera.id, () => fetchSnapshot(this.#deps, camera, request.width, request.height))
       .then((jpeg) => callback(undefined, jpeg))
       .catch((err: unknown) => {
         this.#log.warn(`${camera.name}: snapshot failed: ${errorMessage(err)}`)
@@ -131,6 +132,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
       })
     } catch (err) {
       if (videoReturnPort !== undefined) ports.release(videoReturnPort)
+      this.#log.warn(`${this.#deps.camera().name}: preparing a live view failed: ${errorMessage(err)}`)
       callback(asError(err))
     }
   }
@@ -177,6 +179,12 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
 
       const args = sessionFfmpegArgs(input, plan, prepared, request)
 
+      // What the controller negotiated (no keys): invaluable when a live view spins on a device we cannot see.
+      this.#log.info(
+        `${camera.name}: HomeKit start request video=${JSON.stringify(request.video)} audio=${JSON.stringify(request.audio)} ` +
+          `(announced ssrc video=${prepared.videoSsrc} audio=${prepared.audioSsrc}; client ${prepared.address}, ports ${prepared.videoPort}/${prepared.audioPort})`,
+      )
+
       this.#log.info(
         `${camera.name}: live view ${plan.mode} of channel ${plan.channel.id} (${plan.channel.width}x${plan.channel.height}) ` +
           `for ${request.video.width}x${request.video.height}`,
@@ -206,7 +214,9 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
       requestedWidth,
       transcodeAvailable,
       ...(this.#deps.options?.maxWidth !== undefined && { maxWidth: this.#deps.options.maxWidth }),
-      ...(this.#deps.options?.forceTranscode !== undefined && { forceTranscode: this.#deps.options.forceTranscode }),
+      // Reference default: always re-encode to exactly what HomeKit asked for. Copying the camera's own stream is opt-in
+      // per camera with `forceTranscode: false`; it has not played reliably on iOS (see the wedge 2 hardware findings).
+      forceTranscode: this.#deps.options?.forceTranscode ?? true,
     })
   }
 
@@ -246,7 +256,8 @@ function sessionFfmpegArgs(input: string, plan: StreamPlan, prepared: PreparedSe
       target: {
         address: prepared.address,
         port: prepared.videoPort,
-        ssrc: request.video.ssrc || prepared.videoSsrc,
+        // Like the reference pipeline, send the SSRC we announced in the setup answer (iOS picks its own and works either way).
+        ssrc: prepared.videoSsrc,
         payloadType: request.video.pt,
         srtp: prepared.videoSrtp,
       },
@@ -255,13 +266,16 @@ function sessionFfmpegArgs(input: string, plan: StreamPlan, prepared: PreparedSe
       fps: request.video.fps,
       maxBitrateKbps: request.video.max_bit_rate,
       mtu: request.video.mtu,
+      profile: request.video.profile,
+      level: request.video.level,
+      inputFps: plan.channel.fps,
     },
     ...(request.audio.codec === AudioStreamingCodecType.AAC_ELD && {
       audio: {
         target: {
           address: prepared.address,
           port: prepared.audioPort,
-          ssrc: request.audio.ssrc || prepared.audioSsrc,
+          ssrc: prepared.audioSsrc,
           payloadType: request.audio.pt,
           srtp: prepared.audioSrtp,
         },

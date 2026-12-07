@@ -17,6 +17,8 @@ export interface FfmpegProcess {
 
 export interface FfmpegRunner {
   start(args: string[], hooks: { onExit: (info: ExitInfo) => void }): FfmpegProcess
+  /** One-shot transform: `input` goes to ffmpeg's stdin, stdout is returned. Rejects on a non-zero exit or timeout. */
+  convert(args: string[], input: Buffer): Promise<Buffer>
 }
 
 export interface FfmpegRunnerOptions {
@@ -29,6 +31,7 @@ export interface FfmpegRunnerOptions {
 }
 
 const STDERR_TAIL_BYTES = 4096
+const CONVERT_TIMEOUT_MS = 10_000
 
 export function createFfmpegRunner(opts: FfmpegRunnerOptions): FfmpegRunner {
   const maxLifetimeMs = opts.maxLifetimeMs ?? 4 * 60 * 60_000
@@ -72,6 +75,37 @@ export function createFfmpegRunner(opts: FfmpegRunnerOptions): FfmpegRunner {
       }
 
       return { pid: child.pid, stop }
+    },
+
+    convert(args, input) {
+      return new Promise<Buffer>((resolve, reject) => {
+        const child = spawn(opts.ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+        const out: Buffer[] = []
+        let stderr = ''
+        let settled = false
+        const settle = (fn: () => void): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          fn()
+        }
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          settle(() => reject(new Error(`ffmpeg convert timed out after ${CONVERT_TIMEOUT_MS} ms`)))
+        }, CONVERT_TIMEOUT_MS)
+        timer.unref()
+
+        child.stdout.on('data', (chunk: Buffer) => out.push(chunk))
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr = (stderr + chunk.toString('utf8')).slice(-STDERR_TAIL_BYTES)
+        })
+        child.stdin.on('error', () => {}) // EPIPE when ffmpeg exits early: the close handler reports the real reason
+        child.on('error', (err) => settle(() => reject(err)))
+        child.on('close', (code) =>
+          settle(() => (code === 0 && out.length > 0 ? resolve(Buffer.concat(out)) : reject(new Error(`ffmpeg convert exited ${code}: ${stderr.trim()}`)))),
+        )
+        child.stdin.end(input)
+      })
     },
   }
 }

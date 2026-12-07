@@ -33,6 +33,12 @@ export interface CameraInfo {
   /** Camera-wide video codec as reported by Protect: "h264" or "h265". */
   videoCodec: string
   hasSpeaker: boolean
+  /** Smart-detect object types the model supports (bootstrap `featureFlags.smartDetectTypes`): person, vehicle, animal, package, ... */
+  smartDetectTypes: string[]
+  /** Bootstrap `featureFlags.hasTamperDetection`. */
+  hasTamperDetection: boolean
+  /** Bootstrap `featureFlags.hasLuxCheck`: the camera can report ambient light. */
+  hasLuxCheck: boolean
   channels: ChannelInfo[]
 }
 
@@ -40,10 +46,16 @@ export interface Bootstrap {
   cameras: CameraInfo[]
 }
 
-export interface ProtectUpdate {
-  kind: 'camera'
-  camera: CameraInfo
-}
+/** Domain events from Protect's realtime stream (mapped in protect/realtime.ts). `at` is epoch milliseconds. */
+export type ProtectUpdate =
+  /** A known camera's config changed: rename, online/offline, firmware, channels. */
+  | { kind: 'camera'; camera: CameraInfo }
+  | { kind: 'cameraAdded'; camera: CameraInfo }
+  | { kind: 'cameraRemoved'; cameraId: string }
+  /** `detected: false` is Protect saying the motion ended. */
+  | { kind: 'motion'; cameraId: string; detected: boolean; at: number }
+  | { kind: 'smartDetect'; cameraId: string; objectTypes: string[]; at: number }
+  | { kind: 'tamper'; cameraId: string; at: number }
 
 export type ProtectState = 'connecting' | 'ok' | 'cooldown' | 'auth_failed' | 'unreachable'
 
@@ -80,6 +92,8 @@ export interface ProtectSource {
   rtspUrl(cameraId: string, channelId: number): Promise<string>
   /** JPEG snapshot. Callers should go through SnapshotCache. */
   snapshot(cameraId: string, width: number, height: number): Promise<Buffer>
+  /** Ambient light in lux. Only for cameras with `hasLuxCheck`. One queued REST call: callers cache it. */
+  lux(cameraId: string): Promise<number>
   /** Release sockets and timers. */
   close(): Promise<void>
 }

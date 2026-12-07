@@ -4,6 +4,7 @@ import type { Config } from '../config.ts'
 import { errorMessage } from '../errors.ts'
 import { createGatedAgent } from './gated-dispatcher.ts'
 import { LoginGate, LoginRefusedError } from './login-gate.ts'
+import { createRealtimeMapper } from './realtime.ts'
 import { SerialQueue } from './queue.ts'
 import { ProtectUnavailableError, silentLog } from './types.ts'
 import type { Bootstrap, CameraInfo, Log, ProtectSource, ProtectState, ProtectStatus, ProtectUpdate } from './types.ts'
@@ -86,6 +87,11 @@ export class UnifiProtectSource implements ProtectSource {
     return this.#queue.run(() => camera.snapshot({ width, height }))
   }
 
+  async lux(cameraId: string): Promise<number> {
+    const camera = this.#camera(cameraId)
+    return this.#queue.run(() => camera.lux())
+  }
+
   async close(): Promise<void> {
     this.#abort.abort()
     const client = this.#client
@@ -161,21 +167,40 @@ export class UnifiProtectSource implements ProtectSource {
       }
     })()
 
-    for (const camera of client.cameras) {
-      void (async () => {
-        let last = JSON.stringify(toCameraInfo(camera))
-        try {
-          for await (const current of camera.observe({ signal })) {
-            const info = toCameraInfo(current)
-            const serialised = JSON.stringify(info)
-            if (serialised === last) continue
-            last = serialised
-            for (const cb of this.#updateListeners) cb({ kind: 'camera', camera: info })
+    // One loop for every realtime event (motion, smart detect, device add/remove/patch). The library applies each event
+    // to its store before yielding it, so the mapper reads post-event camera state straight from the client.
+    const mapEvent = createRealtimeMapper({
+      camera: (id) => {
+        const camera = client.camera(id)
+        return camera ? toCameraInfo(camera) : undefined
+      },
+      log: this.#log,
+    })
+    void (async () => {
+      try {
+        for await (const event of client.events({ signal })) {
+          let update: ProtectUpdate | null
+          try {
+            update = mapEvent(event)
+          } catch (err) {
+            this.#log.warn(`could not map a realtime event: ${errorMessage(err)}`)
+            continue
           }
-        } catch (err) {
-          if (!signal.aborted) this.#log.warn(`${camera.name}: update watcher stopped: ${errorMessage(err)}`)
+          if (update) this.#emit(update)
         }
-      })()
+      } catch (err) {
+        if (!signal.aborted) this.#log.warn(`realtime event stream stopped: ${errorMessage(err)}`)
+      }
+    })()
+  }
+
+  #emit(update: ProtectUpdate): void {
+    for (const cb of this.#updateListeners) {
+      try {
+        cb(update)
+      } catch (err) {
+        this.#log.error(`update listener failed: ${errorMessage(err)}`)
+      }
     }
   }
 }
@@ -200,6 +225,9 @@ export function toCameraInfo(camera: Camera): CameraInfo {
     isOnline: camera.isOnline,
     videoCodec: c.videoCodec,
     hasSpeaker: c.hasSpeaker,
+    smartDetectTypes: [...(c.featureFlags.smartDetectTypes ?? [])],
+    hasTamperDetection: c.featureFlags.hasTamperDetection === true,
+    hasLuxCheck: c.featureFlags.hasLuxCheck === true,
     channels: c.channels.map((ch) => ({
       id: ch.id,
       width: ch.width,

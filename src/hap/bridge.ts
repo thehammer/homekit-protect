@@ -7,8 +7,9 @@ import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import { TranscodeBudget } from '../media/stream-delegate.ts'
 import { SnapshotCache } from '../protect/snapshot-cache.ts'
 import { silentLog } from '../protect/types.ts'
-import type { CameraInfo, Log, ProtectSource, ProtectStatus } from '../protect/types.ts'
+import type { CameraInfo, Log, ProtectSource, ProtectStatus, ProtectUpdate } from '../protect/types.ts'
 import { CameraAccessory } from './camera-accessory.ts'
+import { MotionSwitchStore } from './motion-switch-store.ts'
 
 export const BRIDGE_NAME = 'Maisie Protect'
 
@@ -16,7 +17,12 @@ export type PublishFn = (bridge: Bridge, config: Config) => Promise<void>
 
 export interface ProtectBridge {
   readonly bridge: Bridge
+  /** Replaces the known camera list (bootstrap) and reconciles accessories with it. */
   syncCameras(cameras: CameraInfo[]): void
+  /** Applies one realtime update: device changes reconcile accessories, motion/smart/tamper reach the sensors. */
+  applyUpdate(update: ProtectUpdate): void
+  /** Every camera the bridge was told about, exposed or not. */
+  knownCameras(): CameraInfo[]
   setStatus(status: ProtectStatus): void
   publish(): Promise<void>
   unpublish(): Promise<void>
@@ -63,7 +69,9 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
   const ports = new PortAllocator()
   const transcodes = new TranscodeBudget(config.file.maxTranscodes)
   const snapshots = new SnapshotCache()
+  const motionSwitchStore = new MotionSwitchStore(join(config.dataDir, 'motion-switch.json'), log)
   const cameras = new Map<string, CameraAccessory>() // keyed by MAC
+  let known: CameraInfo[] = []
   let protectFault = false // the app mirrors source.status() into setStatus() before publishing
 
   const exposed = (camera: CameraInfo): boolean => {
@@ -77,44 +85,83 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     })
   }
 
+  const accessoryById = (cameraId: string): CameraAccessory | undefined =>
+    [...cameras.values()].find((camera) => camera.info.id === cameraId)
+
+  const newAccessory = (info: CameraInfo): CameraAccessory => {
+    const override = config.file.cameras[info.name]
+    return new CameraAccessory(info, {
+      source,
+      runner,
+      ports,
+      transcodes,
+      snapshots,
+      motionSwitchStore,
+      sensorSettings: {
+        motionSwitch: override?.motionSwitch ?? config.file.motionSwitch,
+        motionResetMs: config.file.motionResetSeconds * 1000,
+        occupancyTimeoutMs: config.file.occupancyTimeoutSeconds * 1000,
+      },
+      log,
+      options: {
+        ...(override?.maxWidth !== undefined && { maxWidth: override.maxWidth }),
+        ...(override?.forceTranscode !== undefined && { forceTranscode: override.forceTranscode }),
+      },
+    })
+  }
+
+  /** Makes the accessories match `known` (filtered by the allowlist / hidden flags): add, update, remove. */
+  const reconcile = (): void => {
+    const wanted = new Map(known.filter(exposed).map((c) => [c.mac.toUpperCase(), c]))
+
+    for (const [mac, info] of wanted) {
+      const existing = cameras.get(mac)
+      if (existing) {
+        existing.update(info)
+        continue
+      }
+      const camera = newAccessory(info)
+      camera.setProtectFault(protectFault)
+      cameras.set(mac, camera)
+      bridge.addBridgedAccessory(camera.accessory)
+      log.info(`exposing camera "${info.name}" (${info.model}, ${info.mac})`)
+    }
+
+    for (const [mac, camera] of [...cameras]) {
+      if (wanted.has(mac)) continue
+      camera.dispose()
+      bridge.removeBridgedAccessory(camera.accessory)
+      cameras.delete(mac)
+      log.info(`removed camera "${camera.info.name}"`)
+    }
+  }
+
   const protectBridge: ProtectBridge = {
     bridge,
 
     syncCameras(list) {
-      const wanted = new Map(list.filter(exposed).map((c) => [c.mac.toUpperCase(), c]))
+      known = [...list]
+      reconcile()
+    },
 
-      for (const [mac, info] of wanted) {
-        const existing = cameras.get(mac)
-        if (existing) {
-          existing.update(info)
-          continue
-        }
-        const override = config.file.cameras[info.name]
-        const camera = new CameraAccessory(info, {
-          source,
-          runner,
-          ports,
-          transcodes,
-          snapshots,
-          log,
-          options: {
-            ...(override?.maxWidth !== undefined && { maxWidth: override.maxWidth }),
-            ...(override?.forceTranscode !== undefined && { forceTranscode: override.forceTranscode }),
-          },
-        })
-        camera.setProtectFault(protectFault)
-        cameras.set(mac, camera)
-        bridge.addBridgedAccessory(camera.accessory)
-        log.info(`exposing camera "${info.name}" (${info.model}, ${info.mac})`)
+    applyUpdate(update) {
+      switch (update.kind) {
+        case 'camera':
+          known = known.map((c) => (c.id === update.camera.id ? update.camera : c))
+          return reconcile()
+        case 'cameraAdded':
+          known = [...known.filter((c) => c.id !== update.camera.id), update.camera]
+          return reconcile()
+        case 'cameraRemoved':
+          known = known.filter((c) => c.id !== update.cameraId)
+          return reconcile()
+        default:
+          accessoryById(update.cameraId)?.applyEvent(update)
       }
+    },
 
-      for (const [mac, camera] of [...cameras]) {
-        if (wanted.has(mac)) continue
-        camera.delegate.stopAll()
-        bridge.removeBridgedAccessory(camera.accessory)
-        cameras.delete(mac)
-        log.info(`removed camera "${camera.info.name}"`)
-      }
+    knownCameras() {
+      return [...known]
     },
 
     setStatus(status) {
@@ -128,7 +175,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
     },
 
     async unpublish() {
-      for (const camera of cameras.values()) camera.delegate.stopAll()
+      for (const camera of cameras.values()) camera.dispose()
       await bridge.unpublish()
     },
 

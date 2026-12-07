@@ -12,6 +12,7 @@ import type { CameraInfo, ProtectStatus } from '../protect/types.ts'
 import {
   allFixtureCameras,
   cleanupTempDirs,
+  frontDoorG4Doorbell,
   garageG3Flex,
   g5Pro,
   isServiceCommunicationFailure,
@@ -226,6 +227,168 @@ describe('createProtectBridge', () => {
       const { bridge } = newBridge()
       assert.doesNotThrow(() => bridge.syncCameras([]))
       assert.deepEqual(names(bridge), [])
+    })
+  })
+
+  describe('knownCameras', () => {
+    it('is empty before any sync', () => {
+      assert.deepEqual(newBridge().bridge.knownCameras(), [])
+    })
+
+    it('lists every camera it was told about, exposed or not', () => {
+      const { bridge } = newBridge(makeConfig({ file: { enabledDevices: ['Loft'], cameras: { Garage: { hidden: true } } } }))
+      bridge.syncCameras(allFixtureCameras)
+      assert.deepEqual(bridge.knownCameras().map((c) => c.id).sort(), allFixtureCameras.map((c) => c.id).sort())
+      assert.deepEqual(names(bridge), ['Loft'])
+    })
+  })
+
+  describe('applyUpdate', () => {
+    const at = 1_780_000_000_000
+
+    describe('camera', () => {
+      it('renames the accessory in place and remembers the new info', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        const uuid = bridge.cameraAccessories()[0]!.UUID
+
+        bridge.applyUpdate({ kind: 'camera', camera: { ...loftG3Instant, name: 'Den' } })
+
+        assert.equal(bridge.cameraAccessories().length, 1)
+        const [accessory] = bridge.cameraAccessories()
+        assert.equal(accessory!.UUID, uuid)
+        assert.equal(accessory!.displayName, 'Den')
+        assert.equal(info(accessory!, Characteristic.Name), 'Den')
+        assert.deepEqual(bridge.knownCameras().map((c) => c.name), ['Den'])
+      })
+
+      it('updates a camera it knows but does not expose, without exposing it', () => {
+        const { bridge } = newBridge(makeConfig({ file: { enabledDevices: ['Loft'] } }))
+        bridge.syncCameras(allFixtureCameras)
+        bridge.applyUpdate({ kind: 'camera', camera: { ...g5Pro, firmware: '9.9.9' } })
+        assert.deepEqual(names(bridge), ['Loft'])
+        assert.equal(bridge.knownCameras().find((c) => c.id === g5Pro.id)!.firmware, '9.9.9')
+      })
+
+      it('faults the accessory when Protect reports the camera offline and recovers when it is back', async () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        const [loft] = bridge.cameraAccessories()
+
+        bridge.applyUpdate({ kind: 'camera', camera: { ...loftG3Instant, isOnline: false } })
+        await assert.rejects(streamingStatusRead(loft!), isServiceCommunicationFailure)
+
+        bridge.applyUpdate({ kind: 'camera', camera: loftG3Instant })
+        await assert.doesNotReject(streamingStatusRead(loft!))
+      })
+    })
+
+    describe('cameraAdded', () => {
+      it('adds an accessory without disturbing the existing ones', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        const loftUuid = bridge.cameraAccessories()[0]!.UUID
+
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+
+        assert.deepEqual(names(bridge).sort(), ['Front Door', 'Loft'])
+        assert.ok(bridge.cameraAccessories().some((a) => a.UUID === loftUuid))
+        assert.ok(bridge.knownCameras().some((c) => c.id === frontDoorG4Doorbell.id))
+      })
+
+      it('honours the allowlist', () => {
+        const { bridge } = newBridge(makeConfig({ file: { enabledDevices: ['Loft'] } }))
+        bridge.syncCameras([loftG3Instant])
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+        assert.deepEqual(names(bridge), ['Loft'])
+        assert.ok(bridge.knownCameras().some((c) => c.id === frontDoorG4Doorbell.id), 'still known')
+      })
+
+      it('honours hidden', () => {
+        const { bridge } = newBridge(makeConfig({ file: { cameras: { 'Front Door': { hidden: true } } } }))
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+        assert.deepEqual(names(bridge), [])
+      })
+
+      it('does not duplicate a camera that is announced twice', () => {
+        const { bridge } = newBridge()
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+        assert.equal(bridge.cameraAccessories().length, 1)
+      })
+
+      it('gives a camera added while Protect is down a faulted accessory', async () => {
+        const { bridge } = newBridge()
+        bridge.setStatus({ state: 'unreachable', cooldownSeconds: 0 })
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+        await assert.rejects(streamingStatusRead(bridge.cameraAccessories()[0]!), isServiceCommunicationFailure)
+      })
+    })
+
+    describe('cameraRemoved', () => {
+      it('removes that camera\'s accessory and forgets the camera', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant, g5Pro])
+        bridge.applyUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
+        assert.deepEqual(names(bridge), ['Loft'])
+        assert.deepEqual(bridge.knownCameras().map((c) => c.id), [loftG3Instant.id])
+      })
+
+      it('forgets a camera it never exposed', () => {
+        const { bridge } = newBridge(makeConfig({ file: { enabledDevices: ['Loft'] } }))
+        bridge.syncCameras([loftG3Instant, g5Pro])
+        bridge.applyUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
+        assert.deepEqual(bridge.knownCameras().map((c) => c.id), [loftG3Instant.id])
+        assert.deepEqual(names(bridge), ['Loft'])
+      })
+
+      it('ignores a camera it has never heard of', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        assert.doesNotThrow(() => bridge.applyUpdate({ kind: 'cameraRemoved', cameraId: 'cam-nope' }))
+        assert.deepEqual(names(bridge), ['Loft'])
+      })
+
+      it('lets the camera come back later as a fresh accessory', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        bridge.applyUpdate({ kind: 'cameraRemoved', cameraId: loftG3Instant.id })
+        bridge.applyUpdate({ kind: 'cameraAdded', camera: loftG3Instant })
+        assert.deepEqual(names(bridge), ['Loft'])
+      })
+    })
+
+    describe('detections', () => {
+      it('never throws for events about cameras it does not know', () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant])
+        assert.doesNotThrow(() => {
+          bridge.applyUpdate({ kind: 'motion', cameraId: 'cam-nope', detected: true, at })
+          bridge.applyUpdate({ kind: 'smartDetect', cameraId: 'cam-nope', objectTypes: ['person'], at })
+          bridge.applyUpdate({ kind: 'tamper', cameraId: 'cam-nope', at })
+        })
+      })
+
+      it('never throws for detections on a camera it knows but does not expose', () => {
+        const { bridge } = newBridge(makeConfig({ file: { enabledDevices: ['Loft'] } }))
+        bridge.syncCameras(allFixtureCameras)
+        assert.doesNotThrow(() => bridge.applyUpdate({ kind: 'motion', cameraId: g5Pro.id, detected: true, at }))
+      })
+
+      it('routes motion to the matching camera\'s sensor', async () => {
+        const { bridge } = newBridge()
+        bridge.syncCameras([loftG3Instant, garageG3Flex])
+        bridge.applyUpdate({ kind: 'motion', cameraId: garageG3Flex.id, detected: true, at })
+        const read = (name: string) => {
+          const accessory = bridge.cameraAccessories().find((a) => a.displayName === name)!
+          return accessory.services
+            .find((s) => s.UUID === Service.MotionSensor.UUID && s.subtype === undefined)!
+            .getCharacteristic(Characteristic.MotionDetected)
+            .handleGetRequest()
+        }
+        assert.equal(await read('Garage'), true)
+        assert.equal(await read('Loft'), false)
+      })
     })
   })
 

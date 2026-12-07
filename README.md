@@ -4,7 +4,7 @@ A native HomeKit bridge for UniFi Protect. One HAP bridge ("Maisie Protect"), on
 exposed as a HomeKit camera. Runs as its own container on Tokyo. This is a service, not a `PluginAction` plugin
 (HomeKit is not a REST/AI/dashboard surface), so the Three Surfaces rule does not apply to it.
 
-Status: **W1** (skeleton, pairing, live view for the cameras in `enabledDevices`, default `["Loft"]`).
+Status: **W2** (all cameras, motion / occupancy / smart-detect sensors, realtime sync, cached snapshots). W1 delivered the skeleton, pairing and the Loft live view.
 
 ## Runtime decisions
 
@@ -30,10 +30,16 @@ src/protect/login-gate.ts     login safety (persisted, see below)
 src/protect/gated-dispatcher.ts  undici interceptor that puts the gate in front of POST /api/auth/login
 src/protect/queue.ts          concurrency-1 FIFO for our REST calls
 src/protect/snapshot-cache.ts 15 s snapshot cache
-src/hap/bridge.ts, camera-accessory.ts
+src/protect/realtime.ts       unifi-protect realtime events -> domain ProtectUpdate (malformed events logged, never thrown)
+src/hap/bridge.ts             bridge + reconcile (add / rename / remove cameras without a restart), applyUpdate()
+src/hap/camera-accessory.ts   one camera: streaming controller + faults
+src/hap/camera-sensors.ts     motion, occupancy, smart-detect, motion switch, tamper, ambient light
+src/hap/motion-switch-store.ts  persisted "Motion Events" switch state (/data/motion-switch.json)
 src/media/channel-select.ts   B6 channel choice (pure)
 src/media/ffmpeg-args.ts      SRTP ffmpeg arguments (pure)
-src/media/ffmpeg-runner.ts    spawn boundary
+src/media/ffmpeg-runner.ts    spawn boundary (live views, plus one-shot convert for snapshot downscaling)
+src/media/resolutions.ts      resolutions advertised to HomeKit per camera
+src/media/snapshot.ts         one snapshot fetch; ffmpeg downscale only if Protect ignored the size
 src/media/stream-delegate.ts  HAP CameraStreamingDelegate
 src/media/ports.ts            UDP return-port allocator
 ```
@@ -69,7 +75,34 @@ Environment (see `.env.example`): `PROTECT_HOST`, `HOMEKIT_PROTECT_USERNAME`, `H
 `DATA_DIR` (`/data`).
 
 `config/homekit-protect.json` (mounted read-only): `enabledDevices` (camera names, MACs or Protect ids; empty/absent
-exposes everything), `cameras.<name>.{hidden,maxWidth,forceTranscode}`, `maxTranscodes` (default 2).
+exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch}`,
+`maxTranscodes` (default 2), `motionSwitch` (default false), `motionResetSeconds` (default 30),
+`occupancyTimeoutSeconds` (default 300).
+
+## Services per camera (W2)
+
+| Service | When | Driven by |
+|---|---|---|
+| MotionSensor ("<camera> Motion") | always | realtime `motionDetected` / `isMotionDetected` patches; clears when Protect says motion ended, or `motionResetSeconds` after the last event |
+| OccupancySensor | always | occupied on any motion or smart detect, clears `occupancyTimeoutSeconds` after the last one |
+| MotionSensor `smartDetect.<type>` | per type in `featureFlags.smartDetectTypes` that is person, vehicle, animal or package | realtime `smartDetect`; clears `motionResetSeconds` after the last event |
+| Switch "Motion Events" | `motionSwitch` on (global or per camera) | off = motion, smart and occupancy events are ignored; persisted per MAC |
+| `StatusTampered` on the motion sensor | `featureFlags.hasTamperDetection` | realtime `tamperDetected`; clears after 60 s |
+| LightSensor | `featureFlags.hasLuxCheck` | on-demand `camera.lux()` through the REST queue, cached 60 s |
+
+A rename in Protect changes the HomeKit names but not the accessory UUID (derived from the MAC). Cameras added to or
+removed from Protect appear and disappear without a restart. An offline camera (or Protect being unavailable) makes every
+sensor read fail with a communication error, which the Home app shows as "No Response".
+
+## Assumptions and open measurements (W2)
+
+* **Q2 (G5 Pro codec)** is unanswered: B6 handles either answer automatically (H.264 medium channel by copy; HEVC
+  transcodes, max 2). Confirm in `/api/protect/cameras` before the budget run.
+* **Fast start (keyframe buffer)** is deliberately not built: it is conditional on a measured median time-to-first-frame
+  above 3 s on 1080p cameras, which needs the real hardware run. Record the numbers from the runbook here; if they miss,
+  the follow-up is `src/media/keyframe-buffer.ts` over the `unifi-protect` livestream API.
+* Services are created from the camera's feature flags when its accessory is built and re-evaluated whenever Protect
+  reports a change; advertised stream resolutions are fixed when the accessory is built (a restart picks up channel changes).
 
 ## Attribution
 

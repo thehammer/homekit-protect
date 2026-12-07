@@ -78,8 +78,11 @@ export async function startApp(deps: AppDeps): Promise<App> {
 
   const unsubscribeStatus = source.onStatus((next) => setStatus(next))
   const unsubscribeUpdates = source.onUpdate((update) => {
-    known = known.map((c) => (c.id === update.camera.id ? update.camera : c))
-    bridge.syncCameras(known)
+    bridge.applyUpdate(update)
+    if (update.kind === 'camera' || update.kind === 'cameraAdded' || update.kind === 'cameraRemoved') {
+      known = bridge.knownCameras()
+      writeCache(cachePath, known, log)
+    }
   })
 
   const ensurePublished = async (): Promise<void> => {
@@ -177,7 +180,10 @@ function readCache(path: string): CameraInfo[] {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
     const cameras = (parsed as { cameras?: unknown }).cameras
-    return Array.isArray(cameras) ? (cameras as CameraInfo[]) : []
+    // Caches written by W1 lack the sensor capability fields: default them rather than dropping the camera.
+    return Array.isArray(cameras)
+      ? (cameras as Partial<CameraInfo>[]).map((c) => ({ smartDetectTypes: [], hasTamperDetection: false, hasLuxCheck: false, ...c }) as CameraInfo)
+      : []
   } catch {
     return []
   }

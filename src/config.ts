@@ -12,7 +12,13 @@ export interface FileConfig {
   /** Camera names (case-insensitive), MACs or Protect ids to expose. Absent or empty = expose everything. */
   enabledDevices?: string[]
   /** Per-camera overrides, keyed by camera name. */
-  cameras: Record<string, { hidden?: boolean; maxWidth?: number; forceTranscode?: boolean }>
+  cameras: Record<string, { hidden?: boolean; maxWidth?: number; forceTranscode?: boolean; motionSwitch?: boolean }>
+  /** Expose a per-camera "Motion Events" switch that turns HomeKit motion/occupancy events on and off. Per-camera `motionSwitch` overrides. */
+  motionSwitch: boolean
+  /** Fallback: a motion or smart-detect sensor clears this long after the last event if Protect never says the motion ended. */
+  motionResetSeconds: number
+  /** The occupancy sensor clears this long after the last motion or smart detect (HBUP default: 300). */
+  occupancyTimeoutSeconds: number
   /** B6: hard cap on concurrent libx264 transcodes. */
   maxTranscodes: number
 }
@@ -52,10 +58,14 @@ const fileSchema = z.object({
         hidden: z.boolean().optional(),
         maxWidth: z.number().int().positive().optional(),
         forceTranscode: z.boolean().optional(),
+        motionSwitch: z.boolean().optional(),
       }),
     )
     .default({}),
-  maxTranscodes: z.number().int().min(0).default(2),
+  motionSwitch: z.boolean().default(false),
+  motionResetSeconds: z.number().positive().default(30),
+  occupancyTimeoutSeconds: z.number().positive().default(300),
+  maxTranscodes: z.number().int().min(0).default(4),
 })
 
 function describe(error: z.ZodError, prefix: string): string {
@@ -89,6 +99,9 @@ export function loadConfig(env: Record<string, string | undefined>, file?: unkno
       ...(f.enabledDevices !== undefined && { enabledDevices: f.enabledDevices }),
       cameras: f.cameras,
       maxTranscodes: f.maxTranscodes,
+      motionSwitch: f.motionSwitch,
+      motionResetSeconds: f.motionResetSeconds,
+      occupancyTimeoutSeconds: f.occupancyTimeoutSeconds,
     },
   }
 }

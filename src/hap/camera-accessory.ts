@@ -14,12 +14,16 @@ import {
   uuid,
 } from '@homebridge/hap-nodejs'
 import type { CameraStreamingOptions } from '@homebridge/hap-nodejs'
+import { advertisedResolutions } from '../media/resolutions.ts'
 import { ProtectStreamingDelegate } from '../media/stream-delegate.ts'
 import type { StreamDelegateDeps, TranscodeBudget } from '../media/stream-delegate.ts'
 import type { FfmpegRunner } from '../media/ffmpeg-runner.ts'
 import type { PortAllocator } from '../media/ports.ts'
 import type { SnapshotCache } from '../protect/snapshot-cache.ts'
-import type { CameraInfo, Log, ProtectSource } from '../protect/types.ts'
+import type { CameraInfo, Log, ProtectSource, ProtectUpdate } from '../protect/types.ts'
+import { CameraSensors } from './camera-sensors.ts'
+import type { SensorSettings } from './camera-sensors.ts'
+import type { MotionSwitchStore } from './motion-switch-store.ts'
 
 export interface CameraAccessoryDeps {
   source: ProtectSource
@@ -27,6 +31,8 @@ export interface CameraAccessoryDeps {
   ports: PortAllocator
   transcodes: TranscodeBudget
   snapshots: SnapshotCache
+  motionSwitchStore: MotionSwitchStore
+  sensorSettings: SensorSettings
   options?: StreamDelegateDeps['options']
   log?: Log
 }
@@ -36,33 +42,25 @@ export function cameraUuid(mac: string): string {
   return uuid.generate(`maisie-protect:camera:${mac.toUpperCase()}`)
 }
 
-const STREAMING_OPTIONS: CameraStreamingOptions = {
-  supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
-  video: {
-    codec: {
-      profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
-      levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
+/** Resolutions follow the camera's own channels (a G4 Doorbell's 1600x1200 is offered); fixed when the accessory is built. */
+function streamingOptions(info: CameraInfo, maxWidth: number | undefined): CameraStreamingOptions {
+  return {
+    supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
+    video: {
+      codec: {
+        profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
+        levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
+      },
+      resolutions: advertisedResolutions(info, maxWidth === undefined ? {} : { maxWidth }),
     },
-    resolutions: [
-      [320, 180, 30],
-      [320, 240, 15],
-      [320, 240, 30],
-      [480, 270, 30],
-      [480, 360, 30],
-      [640, 360, 30],
-      [640, 480, 30],
-      [1280, 720, 30],
-      [1280, 960, 30],
-      [1920, 1080, 30],
-    ],
-  },
-  audio: {
-    twoWayAudio: false,
-    codecs: [
-      { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_16 },
-      { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_24 },
-    ],
-  },
+    audio: {
+      twoWayAudio: false,
+      codecs: [
+        { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_16 },
+        { type: AudioStreamingCodecType.AAC_ELD, samplerate: AudioStreamingSamplerate.KHZ_24 },
+      ],
+    },
+  }
 }
 
 export class CameraAccessory {
@@ -70,6 +68,7 @@ export class CameraAccessory {
   readonly delegate: ProtectStreamingDelegate
   #info: CameraInfo
   #protectFault = false
+  readonly #sensors: CameraSensors
   #controller: CameraController | undefined
 
   constructor(info: CameraInfo, deps: CameraAccessoryDeps) {
@@ -83,12 +82,19 @@ export class CameraAccessory {
       camera: () => this.#info,
       onUnexpectedStop: (sessionId) => controller?.forceStopStreamingSession(sessionId),
     })
-    controller = new CameraController({ delegate: this.delegate, streamingOptions: STREAMING_OPTIONS })
+    controller = new CameraController({ delegate: this.delegate, streamingOptions: streamingOptions(info, deps.options?.maxWidth) })
     this.accessory.configureController(controller)
     this.#controller = controller
 
     this.#writeInformation()
     this.#installFaultHandlers(controller)
+    this.#sensors = new CameraSensors(this.accessory, info, {
+      source: deps.source,
+      store: deps.motionSwitchStore,
+      settings: deps.sensorSettings,
+      isFaulted: () => this.faulted,
+      ...(deps.log !== undefined && { log: deps.log }),
+    })
   }
 
   get info(): CameraInfo {
@@ -103,7 +109,19 @@ export class CameraAccessory {
     const wasFaulted = this.faulted
     this.#info = info
     this.#writeInformation()
+    this.#sensors.reconcile(info)
     if (wasFaulted !== this.faulted) this.#announceFault()
+  }
+
+  /** Routes a realtime motion / smart-detect / tamper update to the sensors. */
+  applyEvent(update: ProtectUpdate): void {
+    this.#sensors.apply(update)
+  }
+
+  /** Stops timers and live streams; call before the accessory leaves the bridge. */
+  dispose(): void {
+    this.#sensors.dispose()
+    this.delegate.stopAll()
   }
 
   setProtectFault(fault: boolean): void {
@@ -141,6 +159,9 @@ export class CameraAccessory {
       const status = management.service.getCharacteristic(Characteristic.StreamingStatus)
       // Pushes the error (or, on recovery, the current value) to subscribed Home app clients.
       status.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : status.value)
+    }
+    for (const characteristic of this.#sensors.faultCharacteristics()) {
+      characteristic.updateValue(this.faulted ? new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE) : characteristic.value)
     }
   }
 }

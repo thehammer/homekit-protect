@@ -3,7 +3,7 @@
 
 import { after, afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Characteristic, Service } from '@homebridge/hap-nodejs'
 import type { Accessory } from '@homebridge/hap-nodejs'
@@ -16,6 +16,7 @@ import {
   authFailedError,
   cleanupTempDirs,
   cooldownError,
+  frontDoorG4Doorbell,
   isServiceCommunicationFailure,
   loftG3Instant,
   g5Pro,
@@ -66,6 +67,18 @@ async function healthOver(app: App): Promise<HealthReport> {
   const res = await fetch(`http://127.0.0.1:${app.healthPort}/health`)
   assert.equal(res.status, 200)
   return (await res.json()) as HealthReport
+}
+
+function cachedCameras(config: Config): Array<Record<string, unknown>> {
+  const parsed = JSON.parse(readFileSync(join(config.dataDir, 'cameras.json'), 'utf8')) as { cameras: Array<Record<string, unknown>> }
+  return parsed.cameras
+}
+
+function motionRead(accessory: Accessory): Promise<unknown> {
+  return accessory.services
+    .find((s) => s.UUID === Service.MotionSensor.UUID && s.subtype === undefined)!
+    .getCharacteristic(Characteristic.MotionDetected)
+    .handleGetRequest()
 }
 
 function readStreamingStatus(accessory: Accessory): Promise<unknown> {
@@ -273,6 +286,124 @@ describe('startApp', () => {
         assert.equal(app.report().status, 'degraded', state)
         assert.equal(app.report().protect.state, state)
       }
+    })
+  })
+
+  describe('realtime updates', () => {
+    it('adds a camera that Protect announces while running, without a restart', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const spy = publishSpy()
+      const app = await launch({ source, publish: spy.publish })
+
+      source.emitUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+      await waitFor(() => app.report().accessories === 2, { what: 'the new camera' })
+
+      assert.deepEqual(app.bridge.cameraAccessories().map((a) => a.displayName).sort(), ['Front Door', 'Loft'])
+      assert.equal(spy.calls.length, 1, 'no republish')
+    })
+
+    it('removes a camera that Protect says is gone', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const app = await launch({ source })
+      source.emitUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
+      await waitFor(() => app.report().accessories === 1, { what: 'the camera to go' })
+      assert.deepEqual(app.bridge.cameraAccessories().map((a) => a.displayName), ['Loft'])
+    })
+
+    it('reflects motion reported by Protect on the camera\'s HomeKit motion sensor', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const app = await launch({ source })
+      const [loft] = app.bridge.cameraAccessories()
+      assert.equal(await motionRead(loft!), false)
+
+      source.emitUpdate({ kind: 'motion', cameraId: loftG3Instant.id, detected: true, at: Date.now() })
+      await waitFor(async () => (await motionRead(loft!)) === true, { what: 'the motion sensor to trigger' })
+    })
+
+    it('does not fall over on detections for cameras it has not heard of', async () => {
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      const app = await launch({ source })
+      assert.doesNotThrow(() => {
+        source.emitUpdate({ kind: 'motion', cameraId: 'cam-nope', detected: true, at: Date.now() })
+        source.emitUpdate({ kind: 'cameraRemoved', cameraId: 'cam-nope' })
+      })
+      assert.equal(app.report().accessories, 1)
+    })
+
+    it('rewrites the camera cache when a camera is added', async () => {
+      const config = makeConfig()
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      await launch({ source, config })
+
+      source.emitUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+      await waitFor(() => cachedCameras(config).length === 2, { what: 'the cache to list the new camera' })
+      assert.deepEqual(cachedCameras(config).map((c) => c.id).sort(), [frontDoorG4Doorbell.id, loftG3Instant.id].sort())
+    })
+
+    it('rewrites the camera cache when a camera is renamed', async () => {
+      const config = makeConfig()
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      await launch({ source, config })
+
+      source.emitUpdate({ kind: 'camera', camera: { ...loftG3Instant, name: 'Den' } })
+      await waitFor(() => cachedCameras(config)[0]?.name === 'Den', { what: 'the cache to carry the new name' })
+    })
+
+    it('rewrites the camera cache when a camera is removed', async () => {
+      const config = makeConfig()
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      await launch({ source, config })
+
+      source.emitUpdate({ kind: 'cameraRemoved', cameraId: g5Pro.id })
+      await waitFor(() => cachedCameras(config).length === 1, { what: 'the cache to drop the camera' })
+      assert.equal(cachedCameras(config)[0]!.id, loftG3Instant.id)
+    })
+
+    it('keeps cameras it does not expose in the cache', async () => {
+      const config = makeConfig({ file: { enabledDevices: ['Loft'] } })
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant, g5Pro] } })
+      const app = await launch({ source, config })
+
+      source.emitUpdate({ kind: 'camera', camera: { ...loftG3Instant, name: 'Loft' } })
+      source.emitUpdate({ kind: 'cameraAdded', camera: frontDoorG4Doorbell })
+      await sleep(30)
+      assert.equal(app.report().accessories, 1, 'the allowlist still applies to cameras added later')
+      assert.ok(cachedCameras(config).some((c) => c.id === g5Pro.id))
+    })
+
+    it('does not touch the camera cache for plain detections', async () => {
+      const config = makeConfig()
+      const source = mockSource({ bootstrap: { cameras: [loftG3Instant] } })
+      await launch({ source, config })
+      const before = readFileSync(join(config.dataDir, 'cameras.json'), 'utf8')
+      source.emitUpdate({ kind: 'motion', cameraId: loftG3Instant.id, detected: true, at: Date.now() })
+      await sleep(30)
+      assert.equal(readFileSync(join(config.dataDir, 'cameras.json'), 'utf8'), before)
+    })
+  })
+
+  describe('a camera cache written by an older version', () => {
+    it('is still readable: the newer camera fields default to "none"', async () => {
+      const config = makeConfig()
+      // W1 cache entries lack smartDetectTypes / hasTamperDetection / hasLuxCheck.
+      const { smartDetectTypes: _s, hasTamperDetection: _t, hasLuxCheck: _l, ...legacyLoft } = loftG3Instant
+      mkdirSync(config.dataDir, { recursive: true })
+      writeFileSync(join(config.dataDir, 'cameras.json'), JSON.stringify({ cameras: [legacyLoft] }))
+
+      const spy = publishSpy()
+      const app = await launch({ source: mockSource({ bootstrap: unreachableError() }), config, publish: spy.publish })
+
+      assert.equal(app.report().accessories, 1)
+      assert.equal(spy.calls.length, 1)
+      const [loft] = app.bridge.cameraAccessories()
+      assert.equal(loft!.displayName, 'Loft')
+      const motionSensors = loft!.services.filter((s) => s.UUID === Service.MotionSensor.UUID)
+      assert.equal(motionSensors.length, 1, 'no smart-detect sensors without known smart-detect types')
+      assert.ok(
+        loft!.services.every((s) => !s.testCharacteristic(Characteristic.StatusTampered)),
+        'no tamper status without tamper detection',
+      )
+      assert.ok(!loft!.services.some((s) => s.UUID === Service.LightSensor.UUID), 'no light sensor without lux support')
     })
   })
 

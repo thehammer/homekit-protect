@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { ConfigError, loadConfig } from '../config.ts'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { ConfigError, loadConfig, readConfigFile } from '../config.ts'
 import { validEnv } from './helpers.ts'
 
 function envWithout(...keys: string[]): Record<string, string | undefined> {
@@ -52,11 +54,11 @@ describe('loadConfig', () => {
     assert.equal(config.homekit.bind, undefined)
   })
 
-  it('defaults the file config to no allowlist, no overrides, and two concurrent transcodes', () => {
+  it('defaults the file config to no allowlist, no overrides, and four concurrent transcodes', () => {
     const config = loadConfig(validEnv())
     assert.equal(config.file.enabledDevices, undefined)
     assert.deepEqual(config.file.cameras, {})
-    assert.equal(config.file.maxTranscodes, 2)
+    assert.equal(config.file.maxTranscodes, 4)
   })
 
   it('carries the parsed config file through', () => {
@@ -76,7 +78,7 @@ describe('loadConfig', () => {
     const config = loadConfig(validEnv(), { enabledDevices: ['Loft'] })
     assert.deepEqual(config.file.enabledDevices, ['Loft'])
     assert.deepEqual(config.file.cameras, {})
-    assert.equal(config.file.maxTranscodes, 2)
+    assert.equal(config.file.maxTranscodes, 4)
   })
 
   describe('rejects bad input with a ConfigError naming the variable', () => {
@@ -147,6 +149,62 @@ describe('loadConfig', () => {
         loadConfig({ ...validEnv(), HOMEKIT_PIN: 'bad', HOMEKIT_PROTECT_PASSWORD: 'super-secret-value' }),
       )
       assert.doesNotMatch(message, /super-secret-value/)
+    })
+  })
+
+  describe('motion and occupancy settings', () => {
+    it('defaults to no motion switch, a 30 s motion reset and a 300 s occupancy timeout', () => {
+      const { file } = loadConfig(validEnv())
+      assert.equal(file.motionSwitch, false)
+      assert.equal(file.motionResetSeconds, 30)
+      assert.equal(file.occupancyTimeoutSeconds, 300)
+    })
+
+    it('carries configured values through', () => {
+      const { file } = loadConfig(validEnv(), {
+        motionSwitch: true,
+        motionResetSeconds: 10,
+        occupancyTimeoutSeconds: 120,
+        cameras: { Loft: { motionSwitch: false }, Garage: { motionSwitch: true } },
+      })
+      assert.equal(file.motionSwitch, true)
+      assert.equal(file.motionResetSeconds, 10)
+      assert.equal(file.occupancyTimeoutSeconds, 120)
+      assert.equal(file.cameras.Loft?.motionSwitch, false)
+      assert.equal(file.cameras.Garage?.motionSwitch, true)
+    })
+
+    it('accepts fractional seconds', () => {
+      assert.equal(loadConfig(validEnv(), { motionResetSeconds: 0.5 }).file.motionResetSeconds, 0.5)
+    })
+
+    for (const field of ['motionResetSeconds', 'occupancyTimeoutSeconds']) {
+      for (const bad of [0, -5, 'soon', null]) {
+        it(`rejects ${field} = ${JSON.stringify(bad)}`, () => {
+          const message = configErrorMessage(() => loadConfig(validEnv(), { [field]: bad }))
+          assert.match(message, new RegExp(field))
+        })
+      }
+    }
+
+    it('rejects a motionSwitch that is not a boolean', () => {
+      configErrorMessage(() => loadConfig(validEnv(), { motionSwitch: 'yes' }))
+      configErrorMessage(() => loadConfig(validEnv(), { cameras: { Loft: { motionSwitch: 'yes' } } }))
+    })
+  })
+
+  describe('the shipped config/homekit-protect.json', () => {
+    const shipped = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'config', 'homekit-protect.json')
+
+    it('is valid JSON the loader accepts', () => {
+      const raw = readConfigFile(shipped)
+      assert.ok(raw !== undefined, 'the file exists')
+      assert.doesNotThrow(() => loadConfig(validEnv(), raw))
+    })
+
+    it('exposes every camera: it has no allowlist', () => {
+      const config = loadConfig(validEnv(), readConfigFile(shipped))
+      assert.equal(config.file.enabledDevices, undefined)
     })
   })
 

@@ -49,7 +49,8 @@ function setup(
     ports,
     transcodes,
     snapshots,
-    ...(opts.options ? { options: opts.options } : {}),
+    // the production default is to re-encode; most tests here exercise the copy path, so opt out unless a test says otherwise
+    options: { forceTranscode: false, ...opts.options },
   })
 
   return {
