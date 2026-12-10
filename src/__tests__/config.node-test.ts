@@ -45,6 +45,15 @@ describe('loadConfig', () => {
     assert.equal(config.dataDir, '/var/lib/hkp')
   })
 
+  it('names the bridge and seeds accessory identity from the environment, with neutral defaults', () => {
+    const defaults = loadConfig(validEnv())
+    assert.equal(defaults.homekit.name, 'Protect Bridge')
+    assert.equal(defaults.homekit.uuidNamespace, 'homekit-protect')
+    const custom = loadConfig({ ...validEnv(), HOMEKIT_BRIDGE_NAME: 'Maisie Protect', HOMEKIT_UUID_NAMESPACE: 'maisie-protect' })
+    assert.equal(custom.homekit.name, 'Maisie Protect')
+    assert.equal(custom.homekit.uuidNamespace, 'maisie-protect')
+  })
+
   it('applies defaults for the optional variables', () => {
     const env = envWithout('HOMEKIT_PORT', 'HEALTH_PORT', 'DATA_DIR', 'HOMEKIT_BIND')
     const config = loadConfig(env)
@@ -193,8 +202,8 @@ describe('loadConfig', () => {
     })
   })
 
-  describe('the shipped config/homekit-protect.json', () => {
-    const shipped = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'config', 'homekit-protect.json')
+  describe('the shipped homekit-protect.example.json', () => {
+    const shipped = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'homekit-protect.example.json')
 
     it('is valid JSON the loader accepts', () => {
       const raw = readConfigFile(shipped)

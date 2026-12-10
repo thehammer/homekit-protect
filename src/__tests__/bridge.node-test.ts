@@ -56,9 +56,9 @@ const DOWN_STATES: ProtectStatus[] = [
 
 describe('createProtectBridge', () => {
   describe('the bridge accessory', () => {
-    it('is named "Maisie Protect"', () => {
+    it('is named after HOMEKIT_BRIDGE_NAME, "Protect Bridge" by default', () => {
       const { bridge } = newBridge()
-      assert.equal(bridge.bridge.displayName, 'Maisie Protect')
+      assert.equal(bridge.bridge.displayName, 'Protect Bridge')
     })
 
     it('is not counted among the camera accessories', () => {

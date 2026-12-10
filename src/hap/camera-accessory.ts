@@ -28,6 +28,7 @@ import { CameraSensors } from './camera-sensors.ts'
 import { DoorbellFeatures } from './doorbell-accessory.ts'
 import type { SensorSettings } from './camera-sensors.ts'
 import type { MotionSwitchStore } from './motion-switch-store.ts'
+import { idSeed } from './identity.ts'
 
 export interface CameraAccessoryDeps {
   source: ProtectSource
@@ -45,7 +46,7 @@ export interface CameraAccessoryDeps {
 
 /** B7: accessory identity derives from the device MAC, so renames and restarts keep Apple Home rooms and automations. */
 export function cameraUuid(mac: string): string {
-  return uuid.generate(`maisie-protect:camera:${mac.toUpperCase()}`)
+  return uuid.generate(idSeed('camera', mac.toUpperCase()))
 }
 
 /** Resolutions follow the camera's own channels (a G4 Doorbell's 1600x1200 is offered); fixed when the accessory is built. */

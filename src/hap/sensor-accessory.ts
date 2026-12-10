@@ -1,6 +1,7 @@
 import type { WithUUID } from '@homebridge/hap-nodejs'
 import { Accessory, Categories, Characteristic, HAPStatus, HapStatusError, Service, uuid } from '@homebridge/hap-nodejs'
 import type { SensorInfo } from '../protect/types.ts'
+import { idSeed } from './identity.ts'
 
 type CharacteristicType = WithUUID<{ new (): Characteristic }>
 type ServiceType = WithUUID<typeof Service>
@@ -16,7 +17,7 @@ const BATTERY_LOW_FALLBACK = 10
 
 /** B7: accessory identity derives from the device MAC, so renames and restarts keep Apple Home rooms and automations. */
 export function sensorUuid(mac: string): string {
-  return uuid.generate(`maisie-protect:sensor:${mac.toUpperCase()}`)
+  return uuid.generate(idSeed('sensor', mac.toUpperCase()))
 }
 
 /**

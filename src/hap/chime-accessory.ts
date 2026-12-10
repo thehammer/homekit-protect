@@ -2,13 +2,14 @@ import { Accessory, Categories, Characteristic, HAPStatus, HapStatusError, Servi
 import { errorMessage } from '../errors.ts'
 import { silentLog } from '../protect/types.ts'
 import type { ChimeInfo, Log, ProtectSource } from '../protect/types.ts'
+import { idSeed } from './identity.ts'
 
 export const PLAY_SWITCH_RESET_MS = 1000
 const DEFAULT_RESTORE_VOLUME = 50
 
 /** B7: identity derives from the device MAC. */
 export function chimeUuid(mac: string): string {
-  return uuid.generate(`maisie-protect:chime:${mac.toUpperCase()}`)
+  return uuid.generate(idSeed('chime', mac.toUpperCase()))
 }
 
 /** A chime volume is an integer percentage; anything else never reaches Protect. */

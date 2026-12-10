@@ -41,7 +41,16 @@ export interface FileConfig {
 
 export interface Config {
   protect: { host: string; username: string; password: string; verifyTls: boolean }
-  homekit: { pin: string; username: string; port: number; bind?: string }
+  homekit: {
+    pin: string
+    username: string
+    port: number
+    bind?: string
+    /** Name of the bridge as Home shows it (and the mDNS service name). */
+    name: string
+    /** Seed for every accessory UUID. Changing it makes HomeKit treat all accessories as new. */
+    uuidNamespace: string
+  }
   healthPort: number
   /** Broker URL (with credentials) for the status topic; absent = MQTT status publishing disabled. */
   mqttUrl?: string
@@ -63,6 +72,9 @@ const envSchema = z.object({
     .regex(/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/, 'must be a MAC-style id like 0E:4A:B5:00:00:01'),
   HOMEKIT_PORT: portSchema.default(51830),
   HOMEKIT_BIND: z.string().min(1).optional(),
+  HOMEKIT_BRIDGE_NAME: z.string().min(1).default('Protect Bridge'),
+  // Identity, not a label: accessory UUIDs are derived from it. Set it once and never change it on a paired bridge.
+  HOMEKIT_UUID_NAMESPACE: z.string().min(1).default('homekit-protect'),
   HEALTH_PORT: z.coerce.number().int().min(0).max(65535).default(5057),
   // Empty (the .env.example default) means "no MQTT status topic".
   HOMEKIT_MQTT_PASSWORD: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
@@ -117,6 +129,8 @@ export function loadConfig(env: Record<string, string | undefined>, file?: unkno
       pin: e.HOMEKIT_PIN,
       username: e.HOMEKIT_USERNAME.toUpperCase(),
       port: e.HOMEKIT_PORT,
+      name: e.HOMEKIT_BRIDGE_NAME,
+      uuidNamespace: e.HOMEKIT_UUID_NAMESPACE,
       ...(e.HOMEKIT_BIND !== undefined && { bind: e.HOMEKIT_BIND }),
     },
     healthPort: e.HEALTH_PORT,

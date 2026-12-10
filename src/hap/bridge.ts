@@ -24,8 +24,8 @@ import { ChimeAccessory } from './chime-accessory.ts'
 import { LiveviewAccessories } from './liveview-accessories.ts'
 import { MotionSwitchStore } from './motion-switch-store.ts'
 import { SensorAccessory } from './sensor-accessory.ts'
+import { idSeed, setIdentityNamespace } from './identity.ts'
 
-export const BRIDGE_NAME = 'Maisie Protect'
 
 export type PublishFn = (bridge: Bridge, config: Config) => Promise<void>
 
@@ -93,10 +93,12 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
   const log = deps.log ?? silentLog
   const publishFn = deps.publish ?? publishWithCiao
 
-  const bridge = new Bridge(BRIDGE_NAME, uuid.generate('maisie-protect:bridge'))
+  // Identity first: every accessory UUID below is derived from this namespace.
+  setIdentityNamespace(config.homekit.uuidNamespace)
+  const bridge = new Bridge(config.homekit.name, uuid.generate(idSeed('bridge')))
   bridge
     .getService(Service.AccessoryInformation)!
-    .setCharacteristic(Characteristic.Manufacturer, 'Maisie')
+    .setCharacteristic(Characteristic.Manufacturer, 'homekit-protect')
     .setCharacteristic(Characteristic.Model, 'Protect Bridge')
     .setCharacteristic(Characteristic.SerialNumber, config.homekit.username)
 
@@ -340,7 +342,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
 
     async publish() {
       await publishFn(bridge, config)
-      log.info(`HomeKit bridge "${BRIDGE_NAME}" published on port ${config.homekit.port}`)
+      log.info(`HomeKit bridge "${config.homekit.name}" published on port ${config.homekit.port}`)
     },
 
     async unpublish() {

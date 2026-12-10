@@ -3,6 +3,7 @@ import type { CharacteristicValue } from '@homebridge/hap-nodejs'
 import { errorMessage } from '../errors.ts'
 import { silentLog } from '../protect/types.ts'
 import type { CameraInfo, LiveviewInfo, Log, ProtectSource, RecordingMode } from '../protect/types.ts'
+import { idSeed } from './identity.ts'
 
 /*
  * Liveview scenes, following HBUP's convention (Q3 option (a): the convention lives in Protect).
@@ -22,10 +23,9 @@ import type { CameraInfo, LiveviewInfo, Log, ProtectSource, RecordingMode } from
 const STATES = ['Home', 'Away', 'Night', 'Off'] as const
 type SceneName = (typeof STATES)[number]
 
-const SECURITY_UUID_SEED = 'maisie-protect:liveview:security-system'
 
 export function sceneUuid(name: string): string {
-  return uuid.generate(`maisie-protect:liveview:switch:${name}`)
+  return uuid.generate(idSeed('liveview', 'switch', name))
 }
 
 export interface LiveviewAccessoriesDeps {
@@ -133,7 +133,7 @@ export class LiveviewAccessories {
   }
 
   #buildSecurity(): Scene {
-    const accessory = new Accessory('Protect', uuid.generate(SECURITY_UUID_SEED))
+    const accessory = new Accessory('Protect', uuid.generate(idSeed('liveview', 'security-system')))
     accessory.category = Categories.SECURITY_SYSTEM
     this.#writeInformation(accessory, 'Security System')
     const service = accessory.addService(Service.SecuritySystem, 'Protect')
@@ -309,7 +309,7 @@ export class LiveviewAccessories {
   #writeInformation(accessory: Accessory, model: string): void {
     accessory
       .getService(Service.AccessoryInformation)!
-      .setCharacteristic(Characteristic.Manufacturer, 'Maisie')
+      .setCharacteristic(Characteristic.Manufacturer, 'homekit-protect')
       .setCharacteristic(Characteristic.Model, model)
       .setCharacteristic(Characteristic.SerialNumber, accessory.UUID)
   }
