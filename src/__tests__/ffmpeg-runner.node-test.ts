@@ -48,7 +48,7 @@ describe('createFfmpegRunner', () => {
 
   it('keeps only the tail of stderr, not the whole log', async () => {
     const hooks = exitCollector()
-    const script = `for (let i = 0; i < 500; i++) console.error('stderr line ' + i); process.exit(1)`
+    const script = `for (let i = 0; i < 500; i++) console.error('stderr line ' + i); process.exitCode = 1`
     newRunner().start(['-e', script], hooks)
     const info = await hooks.first
     assert.match(info.stderrTail, /stderr line 499/)

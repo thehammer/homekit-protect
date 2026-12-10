@@ -81,7 +81,7 @@ export function buildFfmpegArgs(opts: FfmpegStreamOptions): string[] {
     args.push('-c:v', 'copy')
     // HomeKit only plays H.264 up to level 4.0, but the G3 Flex cameras declare level 4.1 on their 1080p channel and
     // iOS then refuses the stream without an error (packets arrive, the live view spins, then restarts every ~30 s;
-    // found on Tokyo: Loft is level 4.0 and works, Basement/Gathering Room are 4.1 and did not). A 1080p channel at the
+    // observed: G3 Instant cameras declare level 4.0 and work, G3 Flex cameras declare 4.1 and did not). A 1080p channel at the
     // frame rates Protect uses fits level 4.0, so rewrite the SPS level in place; this is not a re-encode.
     if (plan.channel.height > COPY_LEVEL_FIX_ABOVE_HEIGHT) args.push('-bsf:v', 'h264_metadata=level=40')
   } else {

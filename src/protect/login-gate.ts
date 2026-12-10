@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 /*
  * UDM login-rate-limit safeguard (B8). The UDM Pro allows roughly 2 login attempts per 10-15 minutes and a failed
- * attempt resets that window; hitting the limit also locks the Maisie agent out of its own UniFi features.
+ * attempt resets that window; hitting the limit also locks every other client using the same account (including other automations) out of the UDM.
  *
  * FINDING (W1 step 2, unifi-protect 5.7.2): the library DOES log in behind the caller's back. `ProtectClient.connect()`
  * logs in once, and the transport's `onUnauthorized` hook (client/client.js -> AuthSession.reauthenticate) re-runs the
