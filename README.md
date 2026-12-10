@@ -1,21 +1,43 @@
-# @maisie/homekit-protect
+# homekit-protect
 
-A native HomeKit bridge for UniFi Protect. One HAP bridge ("Maisie Protect"), one pairing, every Protect camera
-exposed as a HomeKit camera. Runs as its own container on Tokyo. This is a service, not a `PluginAction` plugin
-(HomeKit is not a REST/AI/dashboard surface), so the Three Surfaces rule does not apply to it.
+A native HomeKit bridge for UniFi Protect. One HAP bridge, one pairing, and every Protect camera shows up in Apple Home with live
+view, snapshots, motion, occupancy and smart-detect sensors. It also exposes the doorbell (ring, message switches, two-way
+audio), the UP Chime, UP Sense window/door sensors, Protect liveviews as scenes, and optional camera operating-mode controls.
 
-Status: **W6** (ops: MQTT status topic, dashboard card, watchdog, backup, cutover runbook below). **W3** (doorbell ring, doorbell message switches, UP Chime, two-way audio). W5 added liveview scenes and camera operating-mode controls; W4 the UP Sense window sensors; W2 all cameras, motion / occupancy / smart-detect sensors, realtime sync and cached snapshots; W1 the skeleton, pairing and the Loft live view.
+It talks to Protect directly (`unifi-protect`) and to HomeKit through HAP-NodeJS, so there is no Homebridge in between. It runs as
+a single container and was built as a replacement for `homebridge-unifi-protect`, whose approach to the RTP pipeline it follows.
+
+* Live views are re-encoded by default with the profile and level HomeKit asks for (copying the camera stream is opt-in per
+  camera); transcodes are CPU libx264 and capped.
+* Never hammers your UDM: logins are rationed and survive restarts (see "UDM login safety").
+* Optional status JSON on `GET /health` and, if you run a broker, MQTT.
+
+## Quick start
+
+```bash
+cp .env.example .env                       # fill in PROTECT_HOST, the Protect user, HOMEKIT_PIN, HOMEKIT_USERNAME, HOMEKIT_BIND
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d
+```
+
+Then in the Home app: **Add Accessory → More options**, pick the bridge (or enter `HOMEKIT_PIN`). Host networking is required
+(mDNS). The first discovery after a restart can take a few minutes; if adding spins, wait and retry once rather than adding
+repeatedly.
+
+Build locally instead of pulling the image: `docker build -t homekit-protect .`
+
+Releases are published to `ghcr.io/thehammer/homekit-protect` when a `vX.Y.Z` tag is pushed.
 
 ## Runtime decisions
 
 | | |
 |---|---|
-| Runtime | Node >= 22.20 (B1), not Bun. `node src/index.ts` runs the TypeScript directly (type stripping): no enums, no parameter properties, no `namespace`, `import type` for types, explicit `.ts` import extensions. |
-| Tests | `node --test` (`npm test` in this directory). **Bun cannot import `@homebridge/hap-nodejs`**: it asserts that `chacha20-poly1305` is available from `crypto`, which Bun does not report. Per B1 this package therefore uses `node:test`, and its test files are named `*.node-test.ts` so the repo-wide `bun test` does not discover them. |
-| HAP | `@homebridge/hap-nodejs` **2.3.1** (B3). homebridge 2.5.1 (latest) pins 2.3.1, and it is the newest stable 2.x; homebridge-unifi-protect itself does not pin hap-nodejs. Bump together with a re-run of the hardware checklist. |
+| Runtime | Node >= 22.20, not Bun. `node src/index.ts` runs the TypeScript directly (type stripping): no enums, no parameter properties, no `namespace`, `import type` for types, explicit `.ts` import extensions. |
+| Tests | `node --test` (`npm test` in this directory). **Bun cannot import `@homebridge/hap-nodejs`**: it asserts that `chacha20-poly1305` is available from `crypto`, which Bun does not report. This package therefore uses `node:test`, with test files named `*.node-test.ts` so a Bun test run does not pick them up. |
+| HAP | `@homebridge/hap-nodejs` **2.3.1**. homebridge 2.5.1 (latest) pins 2.3.1, and it is the newest stable 2.x; homebridge-unifi-protect itself does not pin hap-nodejs. Bump together with a re-run of the hardware checklist. |
 | undici | **8.14.0**, exact-pinned as a direct dependency. `src/protect/gated-dispatcher.ts` (the login-safety choke point) imports it, so it must not rely on npm/bun hoisting it from `unifi-protect`. It must stay on the same major as the version `unifi-protect` pins, or the dispatcher API won't match; bump both together. |
-| Protect protocol | `unifi-protect` 5.7.2 (B2), used only from `src/protect/source.ts`. |
-| ffmpeg | `ffmpeg-for-homebridge` 2.2.2 (B4): static build with `libfdk_aac` (AAC-ELD). No NVENC; transcoding is CPU libx264, capped (B6). |
+| Protect protocol | `unifi-protect` 5.7.2, used only from `src/protect/source.ts`. |
+| ffmpeg | `ffmpeg-for-homebridge` 2.2.2: static build with `libfdk_aac` (AAC-ELD). No NVENC; transcoding is CPU libx264, capped. |
 
 ## Layout
 
@@ -31,15 +53,16 @@ src/protect/gated-dispatcher.ts  undici interceptor that puts the gate in front 
 src/protect/queue.ts          concurrency-1 FIFO for our REST calls
 src/protect/snapshot-cache.ts 15 s snapshot cache
 src/protect/realtime.ts       unifi-protect realtime events -> domain ProtectUpdate (malformed events logged, never thrown)
+src/hap/identity.ts           accessory UUID namespace (HOMEKIT_UUID_NAMESPACE)
 src/hap/bridge.ts             bridge + reconcile (add / rename / remove cameras without a restart), applyUpdate()
 src/hap/camera-accessory.ts   one camera: streaming controller + faults
 src/hap/doorbell-accessory.ts ring (debounced) + LCD message switches for a doorbell camera
 src/hap/chime-accessory.ts    UP Chime: volume Lightbulb + play switches
 src/hap/camera-sensors.ts     motion, occupancy, smart-detect, motion switch, tamper, ambient light
-src/hap/camera-controls.ts    opt-in recording-mode and status-light switches (W5)
-src/hap/liveview-accessories.ts  liveview scenes: security system + switches (W5)
+src/hap/camera-controls.ts    opt-in recording-mode and status-light switches
+src/hap/liveview-accessories.ts  liveview scenes: security system + switches
 src/hap/motion-switch-store.ts  persisted "Motion Events" switch state (/data/motion-switch.json)
-src/media/channel-select.ts   B6 channel choice (pure)
+src/media/channel-select.ts   which Protect channel feeds a live view, and when to transcode (pure)
 src/media/ffmpeg-args.ts      SRTP ffmpeg arguments (pure)
 src/media/ffmpeg-runner.ts    spawn boundary (live views, plus one-shot convert for snapshot downscaling)
 src/media/resolutions.ts      resolutions advertised to HomeKit per camera
@@ -77,16 +100,22 @@ Never run this service against the real UDM from a laptop; tests use a mock `Pro
 Environment (see `.env.example`): `PROTECT_HOST`, `HOMEKIT_PROTECT_USERNAME`, `HOMEKIT_PROTECT_PASSWORD`,
 `PROTECT_VERIFY_TLS` (default false: the UDM certificate is self-signed on the LAN), `HOMEKIT_PIN` (`XXX-XX-XXX`),
 `HOMEKIT_USERNAME` (bridge id, MAC style), `HOMEKIT_PORT` (51830), `HOMEKIT_BIND` (LAN IP), `HEALTH_PORT` (5057),
-`DATA_DIR` (`/data`), `HOMEKIT_MQTT_PASSWORD` (password of broker account `homekit`; empty disables the status topic),
-`HOMEKIT_MQTT_HOST` / `HOMEKIT_MQTT_PORT` (default `127.0.0.1` / `1883`: host network, Mosquitto's published port).
+`DATA_DIR` (`/data`), `HOMEKIT_BRIDGE_NAME` (default `Protect Bridge`), `HOMEKIT_UUID_NAMESPACE` (default `homekit-protect`),
+`HOMEKIT_MQTT_PASSWORD` (empty disables the MQTT status topic), `HOMEKIT_MQTT_HOST` / `HOMEKIT_MQTT_PORT` (default
+`127.0.0.1` / `1883`).
 
-`config/homekit-protect.json` (mounted read-only): `enabledDevices` (camera names, MACs or Protect ids; empty/absent
-exposes everything, which is the W2 default), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch,recordingSwitches,statusLightSwitch}`,
-`liveviewPrefix` (default `Protect-`), `sceneOnMode` (`detections` default, or `always`),
-`maxTranscodes` (default 2), `motionSwitch` (default false), `motionResetSeconds` (default 30),
-`occupancyTimeoutSeconds` (default 300).
+**`HOMEKIT_UUID_NAMESPACE` is identity, not a label.** Every accessory UUID is derived from it, and Home keys rooms, names and
+automations on those UUIDs. Choose it once. Changing it on a paired bridge makes HomeKit treat every accessory as new. The default
+suits a fresh install; set it explicitly (for example to the value an earlier setup used) if you are replacing a bridge and want
+HomeKit to recognise its accessories.
 
-## Services per camera (W2)
+Optional JSON file at `/config/homekit-protect.json` (or `HOMEKIT_PROTECT_CONFIG`; see `homekit-protect.example.json`): `enabledDevices`
+(camera names, MACs or Protect ids; empty or absent exposes everything), `cameras.<name>.{hidden,maxWidth,forceTranscode,motionSwitch,recordingSwitches,statusLightSwitch}`,
+`liveviewPrefix` (default `Protect-`), `sceneOnMode` (`detections` default, or `always`), `maxTranscodes` (default 4),
+`motionSwitch` (default false), `motionResetSeconds` (default 30), `occupancyTimeoutSeconds` (default 300).
+`recordingSwitches` and `statusLightSwitch` write to Protect, so they default off.
+
+## Services per camera
 
 | Service | When | Driven by |
 |---|---|---|
@@ -101,7 +130,7 @@ A rename in Protect changes the HomeKit names but not the accessory UUID (derive
 removed from Protect appear and disappear without a restart. An offline camera (or Protect being unavailable) makes every
 sensor read fail with a communication error, which the Home app shows as "No Response".
 
-## Services per UP Sense (W4)
+## Services per UP Sense
 
 One accessory per sensor in bootstrap (`src/hap/sensor-accessory.ts`), UUID from the MAC. Values come from bootstrap,
 then a realtime `devicePatched` for the sensor (mapped to a full-state `sensor` update; patches that change nothing we
@@ -120,13 +149,14 @@ expose are dropped).
 No reading from Protect (`null`) keeps the last value. An offline sensor, or Protect being unavailable, fails every read
 with a communication error ("No Response"). Sensors are in the offline cache (`cameras.json`) so a restart while Protect
 is down still publishes them. `enabledDevices` / `cameras.*` config filter cameras only; sensors are always exposed.
-## Liveview scenes and camera controls (W5)
 
-**Q3 is unanswered; option (a) is implemented**: the convention lives in Protect, as in homebridge-unifi-protect.
+## Liveview scenes and camera controls
+
+The convention lives in Protect, as in homebridge-unifi-protect.
 Liveviews named `Protect-Away`, `Protect-Home`, `Protect-Night`, `Protect-Off` become ONE "Protect" security system;
 any other `Protect-<Name>` becomes a switch named `Protect-<Name>` (accessory name is the full liveview name).
 Liveviews without the prefix ("Default", "Back Yard") are ignored. To pick a different prefix, set `liveviewPrefix`;
-option (b) (an explicit name -> scene mapping in the config file) is not built.
+An explicit name-to-scene mapping in the config file is not built.
 
 | You do in Home | Written to Protect (one PATCH per camera, in order) |
 |---|---|
@@ -139,27 +169,11 @@ option (b) (an explicit name -> scene mapping in the config file) is not built.
   requested state. Scenes never write while Protect is unavailable.
 * Shown state comes from the cameras' realtime config, never from the request: a scene is "on" when every camera in its
   liveview records (`mode != never`).
-* Liveviews added, renamed or removed in Protect reconcile live. Writes need a Protect role that can edit cameras (Q1:
-  Full Management).
+* Liveviews added, renamed or removed in Protect reconcile live. Writes need a Protect role that can edit cameras (Full Management).
 * Per camera, opt in with `cameras.<name>.recordingSwitches` (three exclusive switches: Always / Detections / Never) and
   `statusLightSwitch`. Both default off because they write to Protect.
 
-## Assumptions and open measurements (W2)
-
-* **Q2 (G5 Pro codec)** is unanswered: B6 handles either answer automatically (H.264 medium channel by copy; HEVC
-  transcodes, max 2). Confirm in `/api/protect/cameras` before the budget run.
-* **Fast start (keyframe buffer)** is deliberately not built: it is conditional on a measured median time-to-first-frame
-  above 3 s on 1080p cameras, which needs the real hardware run. Record the numbers from the runbook here; if they miss,
-  the follow-up is `src/media/keyframe-buffer.ts` over the `unifi-protect` livestream API.
-* Services are created from the camera's feature flags when its accessory is built and re-evaluated whenever Protect
-  reports a change; advertised stream resolutions are fixed when the accessory is built (a restart picks up channel changes).
-
-## Attribution
-
-`src/media/ffmpeg-args.ts` follows the RTP/SRTP argument shape used by homebridge-unifi-protect
-(ISC, hjdhjd, v8.5.1). No code is copied from homebridge-plugin-utils (B5).
-
-## Doorbell, chime and two-way audio (W3)
+## Doorbell, chime and two-way audio
 
 * **Ring.** A camera with `featureFlags.isDoorbell` (Front Door, G4 Doorbell) is built with hap-nodejs' `DoorbellController`
   (Doorbell service as primary, plus the usual streaming service). A realtime `doorbellRing` becomes one
@@ -180,40 +194,44 @@ option (b) (an explicit name -> scene mapping in the config file) is not built.
   Nothing is opened until the user speaks. It never retries; when Protect is down it ends quietly (ffmpeg killed, socket and
   ports released) and the live view keeps playing. There is no echo cancellation.
 
-## Ops (W6)
+## Behaviour notes
+
+* The camera's codec decides how a live view is built: H.264 and HEVC sources are both re-encoded to what HomeKit asked for; the
+  optional per-camera copy mode passes H.264 through and, for 1080p copies, rewrites the declared level to 4.0 (HomeKit's maximum)
+  without re-encoding.
+* Services are created from the camera's feature flags when its accessory is built and re-evaluated whenever Protect reports a
+  change; advertised stream resolutions are fixed when the accessory is built (a restart picks up channel changes).
+* First start of a live view waits for a keyframe; there is no keyframe buffer.
+
+## Operations
 
 **Ports.** HAP `51830` (`HOMEKIT_PORT`, TCP + mDNS, host network), health `5057` (`GET /health`, always 200 while the process lives).
 
 **Status surfaces.**
 * `GET /health`: `{status, protect:{state,cooldownSeconds}, hap:{paired,port}, accessories, accessoriesNotResponding, activeStreams}`.
-* MQTT: the same JSON, retained, on `home/homekit/protect/status` on change and every 60 s, as broker user `homekit`
-  (`config/mosquitto.acl`: `topic write home/homekit/#`). A missing broker never affects HomeKit.
-  One-time on Tokyo: `mosquitto_passwd config/mosquitto.passwd homekit`, put the same password in `.env` as
-  `HOMEKIT_MQTT_PASSWORD`, restart `mosquitto` and `homekit-protect`.
-* Agent: `GET /api/protect/homekit` proxies `http://$LAN_IP:5057/health` (2 s timeout, `{status:"down"}` on failure);
-  the dashboard "HomeKit Protect" card reads it and refetches on the MQTT nudge.
-* Tokyo watchdog (`scripts/tokyo/tokyo-health.sh`): `homekit_mem` (FAIL > 800 MB) and `homekit_protect` (FAIL when
-  `/health` is not `ok` on two consecutive runs).
-* Backup: `scripts/backup-tokyo.sh` copies the `maisie_homekit-protect-data` volume (pairings; losing it forces a re-pair).
+  `status` is `ok` only while Protect is connected.
+* MQTT (optional): the same JSON, retained, on `home/homekit/protect/status`, on change and every 60 s, as broker user `homekit`.
+  A missing broker never affects HomeKit. Give the account write access to `home/homekit/#` only.
 
-**Deploy.** `./scripts/deploy-tokyo.sh homekit-protect`. Do not restart it together with `maisie`.
+**Backups.** The data volume holds the HomeKit pairings (`/data/persist`) and the login cooldown (`/data/login-state.json`).
+Losing the pairings means re-pairing and rebuilding rooms and automations; back the volume up.
 
-**Pairing reset.** Remove "Maisie Protect" from Apple Home, `docker compose stop homekit-protect`, delete the HAP
-pairing store (`/data/persist` in the volume, e.g. `docker run --rm -v maisie_homekit-protect-data:/data alpine rm -rf /data/persist`),
-`docker compose up -d homekit-protect`, pair again with `HOMEKIT_PIN`. Keep `/data/login-state.json` (it is the login cooldown).
+**Pairing reset.** Remove the bridge from Apple Home, stop the container, delete `/data/persist` in the volume
+(for example `docker run --rm -v <volume>:/data alpine rm -rf /data/persist`), start it and pair again with `HOMEKIT_PIN`.
+Keep `/data/login-state.json`: it is the login cooldown.
 
-## Cutover runbook (user-driven, ~1-2 h; plan an evening)
+**Restarts.** Every start performs one UniFi login, and the gate allows at most two per 30 minutes. Restarting more often than
+that puts the bridge into a cooldown during which every camera shows "No Response" until it ends (it recovers by itself).
 
-Prerequisites: W1-W6 deployed and verified in the "Maisie Test" home; Q5 answered.
+## Migrating from homebridge-unifi-protect
 
-1. List every Apple Home automation/scene that references the HBUP cameras, doorbell or sensors (Q5). Screenshot the
-   rooms of the 13 HBUP accessories.
-2. Remove "Maisie Protect" from the "Maisie Test" home; stop the service; delete `/data/persist` (pairing reset above); start.
-3. In Homebridge on Sapporo, **disable** (do not uninstall; keep 2 weeks as rollback) the `homebridge-unifi-protect`
-   plugin. Remove stale HBUP accessories from Apple Home if they linger.
-4. Pair "Maisie Protect" into the real home (code = `HOMEKIT_PIN`); assign rooms; rebuild automations from the list.
-5. Verify: doorbell ring on iPhone **and Apple TV**, live view on each camera, sensors, scenes, remote access over cellular.
-6. Resilience: reboot the UDM (Protect restart), then Tokyo, then Sapporo. Each time: no re-pairing, accessories recover
-   within ~2 minutes of the device coming back, and the container log shows at most one login per recovery and no
-   cooldown lockout.
-7. After 2 weeks without regressions, uninstall HBUP / Homebridge from Sapporo.
+1. List the Home automations and scenes that reference the old cameras, doorbell or sensors, and note their rooms.
+2. Remove the old bridge from Home, or disable the plugin. Keep it for a couple of weeks as a rollback.
+3. Pair this bridge (`HOMEKIT_PIN`), assign rooms and rebuild the automations from your list.
+4. Check the doorbell ring on iPhone **and** Apple TV, a live view on each camera, the sensors and scenes, and remote access.
+5. Reboot the UDM, then the host, and confirm there is no re-pairing and accessories recover within a couple of minutes.
+
+## Attribution
+
+`src/media/ffmpeg-args.ts` follows the RTP/SRTP argument shape used by homebridge-unifi-protect
+(ISC, hjdhjd, v8.5.1). No code is copied from homebridge-plugin-utils.

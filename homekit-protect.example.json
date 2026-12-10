@@ -1,0 +1,8 @@
+{
+  "maxTranscodes": 2,
+  "motionSwitch": false,
+  "cameras": {
+    "Garage": { "hidden": true },
+    "Loft": { "recordingSwitches": false, "statusLightSwitch": false }
+  }
+}

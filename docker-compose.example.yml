@@ -1,0 +1,16 @@
+# Host networking is required: HAP advertises over mDNS and the Home app connects to this host's LAN IP directly.
+services:
+  homekit-protect:
+    image: ghcr.io/thehammer/homekit-protect:latest   # pin a version tag in real use
+    network_mode: host
+    env_file: .env
+    volumes:
+      - homekit-protect-data:/data                    # HomeKit pairings and the login-cooldown state: back this up
+      - ./homekit-protect.json:/config/homekit-protect.json:ro   # optional, see homekit-protect.example.json
+    mem_limit: 1g
+    tmpfs:
+      - /tmp:size=256m
+    restart: unless-stopped
+
+volumes:
+  homekit-protect-data:

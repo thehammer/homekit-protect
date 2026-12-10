@@ -1,10 +1,27 @@
 {
-  "name": "@maisie/homekit-protect",
+  "name": "homekit-protect",
   "version": "0.1.0",
-  "description": "Native HomeKit bridge for UniFi Protect (Node 22, own container)",
+  "description": "Native HomeKit bridge for UniFi Protect: cameras, doorbell, chime, sensors and scenes in Apple Home (Node 22, one container)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thehammer/homekit-protect.git"
+  },
+  "homepage": "https://github.com/thehammer/homekit-protect#readme",
+  "keywords": [
+    "homekit",
+    "unifi",
+    "unifi-protect",
+    "hap",
+    "apple-home",
+    "camera",
+    "doorbell"
+  ],
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.20" },
+  "engines": {
+    "node": ">=22.20"
+  },
   "scripts": {
     "start": "node src/index.ts",
     "test": "node --test \"src/__tests__/*.node-test.ts\"",
