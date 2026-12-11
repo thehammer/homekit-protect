@@ -49,9 +49,9 @@ describe('loadConfig', () => {
     const defaults = loadConfig(validEnv())
     assert.equal(defaults.homekit.name, 'Protect Bridge')
     assert.equal(defaults.homekit.uuidNamespace, 'homekit-protect')
-    const custom = loadConfig({ ...validEnv(), HOMEKIT_BRIDGE_NAME: 'Maisie Protect', HOMEKIT_UUID_NAMESPACE: 'maisie-protect' })
-    assert.equal(custom.homekit.name, 'Maisie Protect')
-    assert.equal(custom.homekit.uuidNamespace, 'maisie-protect')
+    const custom = loadConfig({ ...validEnv(), HOMEKIT_BRIDGE_NAME: 'Home Cameras', HOMEKIT_UUID_NAMESPACE: 'earlier-seed' })
+    assert.equal(custom.homekit.name, 'Home Cameras')
+    assert.equal(custom.homekit.uuidNamespace, 'earlier-seed')
   })
 
   it('applies defaults for the optional variables', () => {

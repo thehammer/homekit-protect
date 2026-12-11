@@ -1,5 +1,5 @@
 // Accessory UUIDs are what HomeKit keys rooms, names and automations on. A bridge that was paired with an earlier release
-// (seeds beginning "maisie-protect:") must keep exactly the same UUIDs when it sets HOMEKIT_UUID_NAMESPACE=maisie-protect.
+// (a different seed prefix) must keep exactly the same UUIDs when HOMEKIT_UUID_NAMESPACE is set to that prefix.
 
 import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,13 +21,13 @@ describe('accessory identity', () => {
   })
 
   it('reproduces the UUIDs of bridges paired before the namespace was configurable', () => {
-    setIdentityNamespace('maisie-protect')
-    assert.equal(idSeed('bridge'), 'maisie-protect:bridge')
-    assert.equal(cameraUuid('aa:bb:cc:dd:ee:ff'), uuid.generate(`maisie-protect:camera:${MAC}`))
-    assert.equal(sensorUuid(MAC), uuid.generate(`maisie-protect:sensor:${MAC}`))
-    assert.equal(chimeUuid(MAC), uuid.generate(`maisie-protect:chime:${MAC}`))
-    assert.equal(sceneUuid('Protect-Night'), uuid.generate('maisie-protect:liveview:switch:Protect-Night'))
-    assert.equal(idSeed('liveview', 'security-system'), 'maisie-protect:liveview:security-system')
+    setIdentityNamespace('earlier-seed')
+    assert.equal(idSeed('bridge'), 'earlier-seed:bridge')
+    assert.equal(cameraUuid('aa:bb:cc:dd:ee:ff'), uuid.generate(`earlier-seed:camera:${MAC}`))
+    assert.equal(sensorUuid(MAC), uuid.generate(`earlier-seed:sensor:${MAC}`))
+    assert.equal(chimeUuid(MAC), uuid.generate(`earlier-seed:chime:${MAC}`))
+    assert.equal(sceneUuid('Protect-Night'), uuid.generate('earlier-seed:liveview:switch:Protect-Night'))
+    assert.equal(idSeed('liveview', 'security-system'), 'earlier-seed:liveview:security-system')
   })
 
   it('gives different UUIDs under different namespaces', () => {
