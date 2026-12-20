@@ -19,6 +19,7 @@ import type { StreamPlan } from './channel-select.ts'
 import { buildFfmpegArgs } from './ffmpeg-args.ts'
 import type { FfmpegProcess, FfmpegRunner } from './ffmpeg-runner.ts'
 import type { PortAllocator } from './ports.ts'
+import { ReturnPortListener } from './return-ports.ts'
 import { fetchSnapshot } from './snapshot.ts'
 import { TalkbackRelay } from './talkback.ts'
 import type { UdpSocketLike } from './talkback.ts'
@@ -61,6 +62,8 @@ export interface StreamDelegateDeps {
   options?: { maxWidth?: number; forceTranscode?: boolean }
   /** Test seam: the UDP socket two-way audio listens on. */
   createUdpSocket?: () => UdpSocketLike
+  /** Socket factory for the RTCP return-port listeners (separate from talkback's so each can be faked independently). */
+  createReturnSocket?: () => UdpSocketLike
   /** Called when ffmpeg dies on its own, so the controller can tell the Home app the stream ended. */
   onUnexpectedStop?: (sessionId: string) => void
   log?: Log
@@ -82,6 +85,8 @@ interface LiveSession {
   prepared: PreparedSession
   process?: FfmpegProcess
   talkback?: TalkbackRelay
+  /** Keeps the announced return ports bound so the controller's RTCP is not bounced with ICMP port unreachable. */
+  returnPorts?: ReturnPortListener
   transcoding: boolean
   cancelled: boolean
 }
@@ -194,6 +199,13 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
         `${camera.name}: live view ${plan.mode} of channel ${plan.channel.id} (${plan.channel.width}x${plan.channel.height}) ` +
           `for ${request.video.width}x${request.video.height}`,
       )
+      // Open the return ports before media flows. Two-way audio (a camera with a speaker) already owns the audio return port.
+      const hasTalkback = camera.hasSpeaker && request.audio.codec === AudioStreamingCodecType.AAC_ELD
+      live.returnPorts = new ReturnPortListener(
+        hasTalkback ? [prepared.videoReturnPort] : [prepared.videoReturnPort, prepared.audioReturnPort],
+        { label: camera.name, log: this.#log, ...(this.#deps.createReturnSocket && { createSocket: this.#deps.createReturnSocket }) },
+      )
+      live.returnPorts.start()
       live.process = runner.start(args, {
         onExit: (info) => {
           if (!this.#live.has(request.sessionID)) return // we stopped it
@@ -204,7 +216,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
           this.#deps.onUnexpectedStop?.(request.sessionID)
         },
       })
-      if (camera.hasSpeaker && request.audio.codec === AudioStreamingCodecType.AAC_ELD) {
+      if (hasTalkback) {
         live.talkback = this.#startTalkback(request, prepared)
       }
       callback()
@@ -259,6 +271,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
     const live = this.#live.get(sessionId)
     if (live) {
       this.#live.delete(sessionId)
+      live.returnPorts?.stop() // before the ports they hold go back to the pool
       live.talkback?.stop() // before the return port it listens on goes back to the pool
       if (live.transcoding) this.#deps.transcodes.release()
     }

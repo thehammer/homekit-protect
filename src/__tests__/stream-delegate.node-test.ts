@@ -12,6 +12,7 @@ import type { CameraInfo } from '../protect/types.ts'
 import {
   channelByWidth,
   fakeUdpFactory,
+  fakeUdpSocket,
   g5Pro,
   hasFlagValue,
   hevcCamera,
@@ -35,6 +36,7 @@ function setup(
     camera?: CameraInfo
     maxTranscodes?: number
     options?: { maxWidth?: number; forceTranscode?: boolean }
+    udpFactory?: () => ReturnType<typeof fakeUdpSocket>
   } = {},
 ) {
   const camera = opts.camera ?? loftG3Instant
@@ -43,6 +45,7 @@ function setup(
   const ports = new PortAllocator({ min: PORT_MIN, max: PORT_MAX })
   const transcodes = new TranscodeBudget(opts.maxTranscodes ?? 2)
   const snapshots = new SnapshotCache()
+  const returnUdp = fakeUdpFactory() // RTCP return-port listeners
   const udp = fakeUdpFactory() // cameras with a speaker open a talkback return socket on START: never a real one in tests
   const delegate = new ProtectStreamingDelegate({
     camera: () => camera,
@@ -52,6 +55,7 @@ function setup(
     transcodes,
     snapshots,
     createUdpSocket: udp.create,
+    createReturnSocket: opts.udpFactory ?? returnUdp.create,
     // the production default is to re-encode; most tests here exercise the copy path, so opt out unless a test says otherwise
     options: { forceTranscode: false, ...opts.options },
   })
@@ -64,6 +68,7 @@ function setup(
     transcodes,
     delegate,
     udp,
+    returnUdp,
     snapshot(width = 640, height = 360) {
       return new Promise<{ error?: Error | number; buffer?: Buffer }>((resolve) => {
         delegate.handleSnapshotRequest({ width, height }, (error, buffer) => {
@@ -253,6 +258,76 @@ describe('ProtectStreamingDelegate', () => {
     })
   })
 
+  describe('return ports', () => {
+    const announced = (response: unknown): number[] => {
+      const r = response as { video: { port: number }; audio: { port: number } }
+      return [r.video.port, r.audio.port].sort()
+    }
+    const noSpeaker = { ...loftG3Instant, hasSpeaker: false }
+    const withSpeaker = { ...loftG3Instant, hasSpeaker: true }
+
+    it('keeps the announced video and audio return ports bound for a camera without a speaker', async () => {
+      const t = setup({ camera: noSpeaker })
+      const { response } = await t.prepare('s1')
+      assert.equal(await t.start('s1'), undefined)
+
+      assert.deepEqual(
+        t.returnUdp.open.map((s) => s.bound).sort(),
+        announced(response),
+        'both announced ports are listening, so the controller\'s RTCP is not bounced',
+      )
+    })
+
+    it('binds each announced port exactly once when two-way audio already owns the audio port', async () => {
+      const t = setup({ camera: withSpeaker })
+      const { response } = await t.prepare('s1')
+      assert.equal(await t.start('s1'), undefined)
+
+      const bound = [...t.returnUdp.open, ...t.udp.open].map((s) => s.bound).sort()
+      assert.deepEqual(bound, announced(response))
+      assert.equal(new Set(bound).size, bound.length, 'no port is bound twice')
+    })
+
+    it('closes the sockets before the ports return to the pool when the stream stops', async () => {
+      const t = setup({ camera: noSpeaker })
+      await t.prepare('s1')
+      await t.start('s1')
+      assert.ok(t.returnUdp.open.length > 0)
+
+      assert.equal(await t.stop('s1'), undefined)
+
+      assert.equal(t.returnUdp.open.length, 0)
+      assert.equal(t.ports.inUse, 0)
+    })
+
+    it('closes them too when ffmpeg dies on its own', async () => {
+      const t = setup({ camera: noSpeaker })
+      await t.prepare('s1')
+      await t.start('s1')
+
+      t.runner.started[0]!.exit({ code: 1 })
+
+      assert.equal(t.returnUdp.open.length, 0)
+    })
+
+    it('still starts the stream when a return port cannot be bound', async () => {
+      const t = setup({
+        camera: noSpeaker,
+        udpFactory: () => {
+          const socket = fakeUdpSocket()
+          socket.bind = () => {
+            throw new Error('EADDRINUSE')
+          }
+          return socket
+        },
+      })
+      await t.prepare('s1')
+
+      assert.equal(await t.start('s1'), undefined)
+      assert.equal(t.runner.started.length, 1, 'ffmpeg still ran')
+    })
+  })
+
   describe('stopping a stream', () => {
     it('kills that session\'s ffmpeg and frees its slot and ports', async () => {
       const t = setup()
@@ -403,6 +478,7 @@ describe('ProtectStreamingDelegate', () => {
         ports: first.ports,
         transcodes: first.transcodes,
         snapshots: new SnapshotCache(),
+        createReturnSocket: fakeUdpFactory().create,
         createUdpSocket: fakeUdpFactory().create, // hevcCamera has a speaker: never bind a real talkback socket in tests
       })
       await first.open('s1')
