@@ -224,9 +224,23 @@ describe('ProtectStreamingDelegate', () => {
       assert.ok(hasFlagValue(args, '-c:v', 'copy'))
       assert.ok(!args.includes('libx264'))
       assert.ok(
-        args.some((a) => a.startsWith(`srtp://${HOMEKIT_TARGET_ADDRESS}:${HOMEKIT_VIDEO_PORT}`)),
-        'sends to the controller address and port from the prepare request',
+        args.some((a) => /^srtp:\/\/127\.0\.0\.1:\d+\?/.test(a)),
+        'sends to the local media relay, which forwards to the controller from the announced port',
       )
+    })
+
+    it('delivers the video to the controller address and port from the prepare request, from the announced video port', async () => {
+      const t = setup()
+      const { response } = await t.prepare('s1')
+      await t.start('s1')
+
+      const target = t.runner.started[0]!.args.find((a) => a.startsWith('srtp://'))!
+      const relayPort = Number(/:(\d+)\?/.exec(target)![1])
+      const rtp = Buffer.from([0x80, 0x63, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xaa])
+      t.returnUdp.open.find((s) => s.bound === relayPort)!.emitMessage(rtp, '127.0.0.1')
+
+      const announcedSocket = t.returnUdp.open.find((s) => s.bound === (response as { video: { port: number } }).video.port)!
+      assert.deepEqual(announcedSocket.sent, [{ buf: rtp, port: HOMEKIT_VIDEO_PORT, address: HOMEKIT_TARGET_ADDRESS }])
     })
 
     it('does not use a transcode slot for a copied stream', async () => {
@@ -271,11 +285,9 @@ describe('ProtectStreamingDelegate', () => {
       const { response } = await t.prepare('s1')
       assert.equal(await t.start('s1'), undefined)
 
-      assert.deepEqual(
-        t.returnUdp.open.map((s) => s.bound).sort(),
-        announced(response),
-        'both announced ports are listening, so the controller\'s RTCP is not bounced',
-      )
+      const bound = t.returnUdp.open.map((s) => s.bound as number)
+      for (const port of announced(response)) assert.ok(bound.includes(port), `announced port ${port} is listening, so the controller's RTCP is not bounced`)
+      assert.equal(new Set(bound).size, bound.length, 'no port is bound twice')
     })
 
     it('binds each announced port exactly once when two-way audio already owns the audio port', async () => {
@@ -284,7 +296,7 @@ describe('ProtectStreamingDelegate', () => {
       assert.equal(await t.start('s1'), undefined)
 
       const bound = [...t.returnUdp.open, ...t.udp.open].map((s) => s.bound).sort()
-      assert.deepEqual(bound, announced(response))
+      for (const port of announced(response)) assert.ok(bound.includes(port), `announced port ${port} is listening`)
       assert.equal(new Set(bound).size, bound.length, 'no port is bound twice')
     })
 

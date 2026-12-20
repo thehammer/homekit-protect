@@ -68,3 +68,85 @@ export class ReturnPortListener {
     }
   }
 }
+
+export interface MediaRelayConfig {
+  /** The return port announced to HomeKit: the controller sends its RTCP here and expects our media to come from here. */
+  announcedPort: number
+  /** A free local port ffmpeg is pointed at instead of the controller. */
+  localPort: number
+  /** The controller's media port (address and port from SetupEndpoints). */
+  destination: { address: string; port: number }
+}
+
+const LOOPBACK = '127.0.0.1'
+
+/**
+ * Sends a stream's media to the controller from the port we announced, rather than from the random port ffmpeg would pick.
+ *
+ * HomeKit's streaming spec has the accessory send RTP from its announced port; iOS tolerates any source port, tvOS may not.
+ * ffmpeg cannot own that port without leaving it unbound for the seconds before it opens its output (the controller's RTCP is
+ * already arriving, and an ICMP "port unreachable" is what breaks the Apple TV), so we hold the port for the whole live view
+ * and ffmpeg sends to a loopback port; every datagram it sends (SRTP and its RTCP) is forwarded unchanged. Datagrams that
+ * arrive on the announced port (the controller's RTCP receiver reports) are read and dropped.
+ */
+export class MediaRelay {
+  readonly #config: MediaRelayConfig
+  readonly #deps: ReturnPortDeps
+  readonly #log: Log
+  #sockets: UdpSocketLike[] = []
+  #stopped = false
+
+  constructor(config: MediaRelayConfig, deps: ReturnPortDeps = {}) {
+    this.#config = config
+    this.#deps = deps
+    this.#log = deps.log ?? silentLog
+  }
+
+  /** Returns false when a socket could not be set up, so the caller can fall back to sending directly. */
+  start(): boolean {
+    const { announcedPort, localPort, destination } = this.#config
+    const label = this.#deps.label ?? 'HomeKit'
+    try {
+      const outward = (this.#deps.createSocket ?? createUdpSocket)()
+      const inward = (this.#deps.createSocket ?? createUdpSocket)()
+      this.#sockets.push(outward, inward)
+      for (const socket of [outward, inward]) {
+        socket.on('error', (err) => {
+          this.#log.warn(`${label}: media relay socket failed: ${errorMessage(err)}`)
+          this.stop()
+        })
+      }
+      outward.on('message', () => {
+        // the controller's RTCP receiver report: it only needs somewhere to land
+      })
+      inward.on('message', (packet, rinfo) => {
+        if (rinfo?.address !== LOOPBACK) return // only our own ffmpeg may speak through the announced port
+        try {
+          outward.send(packet, destination.port, destination.address)
+        } catch {
+          // the socket was closed under us; the stream is ending
+        }
+      })
+      outward.bind(announcedPort)
+      inward.bind(localPort)
+      return true
+    } catch (err) {
+      this.#log.warn(`${label}: could not set up the media relay on port ${announcedPort}: ${errorMessage(err)}`)
+      this.stop()
+      return false
+    }
+  }
+
+  /** Closes both sockets. Idempotent. */
+  stop(): void {
+    if (this.#stopped) return
+    this.#stopped = true
+    for (const socket of this.#sockets.splice(0)) {
+      try {
+        socket.close()
+      } catch {
+        // already closed
+      }
+    }
+  }
+}
