@@ -569,6 +569,7 @@ function delegateSetup(camera: CameraInfo = frontDoorG4Doorbell) {
     transcodes: new TranscodeBudget(2),
     snapshots: new SnapshotCache(),
     options: { forceTranscode: false },
+    createReturnSocket: fakeUdpFactory().create, // RTCP return-port listeners: never real sockets in tests
     createUdpSocket: () => {
       const socket = udp.create()
       const close = socket.close.bind(socket)
