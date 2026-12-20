@@ -31,6 +31,8 @@ export interface FfmpegStreamOptions {
     level: number
     /** Frame rate of the source channel, to decide where the fps filter goes. */
     inputFps: number
+    /** Pad the fitted picture with black to exactly width x height, so the stream is the size HomeKit asked for. */
+    padToRequested?: boolean
   }
   // packetTimeMs is what HomeKit asked for; AAC-ELD fixes its own frame length, so ffmpeg needs no option for it.
   audio?: { target: SrtpTarget; sampleRateKHz: number; packetTimeMs: number; bitrateKbps: number; channels: number }
@@ -91,8 +93,9 @@ export function buildFfmpegArgs(opts: FfmpegStreamOptions): string[] {
     // (-crf 20 limited by -maxrate/-bufsize at the bitrate HomeKit asked for).
     const bitrate = video.maxBitrateKbps
     const fit = `scale=w='min(${video.width},iw)':h='min(${video.height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2`
+    const sized = video.padToRequested ? `${fit},pad=${video.width}:${video.height}:(ow-iw)/2:(oh-ih)/2:black` : fit
     const fps = `fps=${video.fps}`
-    const filters = video.fps < video.inputFps ? [fps, fit] : video.fps > video.inputFps ? [fit, fps] : [fit]
+    const filters = video.fps < video.inputFps ? [fps, sized] : video.fps > video.inputFps ? [sized, fps] : [sized]
     args.push(
       '-c:v', 'libx264',
       '-preset', 'veryfast',
