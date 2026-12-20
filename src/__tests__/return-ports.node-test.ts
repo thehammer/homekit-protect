@@ -3,7 +3,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { ReturnPortListener } from '../media/return-ports.ts'
+import { MediaRelay, ReturnPortListener } from '../media/return-ports.ts'
 import { fakeUdpFactory, fakeUdpSocket, recordingLog } from './helpers.ts'
 
 describe('ReturnPortListener', () => {
@@ -52,5 +52,66 @@ describe('ReturnPortListener', () => {
     assert.equal(udp.sockets[0]!.closed, true)
     assert.equal(udp.sockets[1]!.closed, false)
     assert.match(log.messages.warn.join('\n'), /40010.*boom/)
+  })
+})
+
+describe('MediaRelay', () => {
+  const config = { announcedPort: 40020, localPort: 40021, destination: { address: '192.168.1.9', port: 60926 } }
+  const media = Buffer.from([0x80, 0x63, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0xaa])
+
+  it('listens on the announced port and on the local port ffmpeg sends to', () => {
+    const udp = fakeUdpFactory()
+    assert.equal(new MediaRelay(config, { createSocket: udp.create }).start(), true)
+    assert.deepEqual(udp.sockets.map((s) => s.bound).sort(), [40020, 40021])
+  })
+
+  it('forwards what ffmpeg sends to the controller, from the announced port socket, byte for byte', () => {
+    const udp = fakeUdpFactory()
+    new MediaRelay(config, { createSocket: udp.create }).start()
+    const [announced, local] = [udp.sockets.find((s) => s.bound === 40020)!, udp.sockets.find((s) => s.bound === 40021)!]
+    local.emitMessage(media, '127.0.0.1')
+    assert.equal(local.sent.length, 0, 'nothing leaves from the local socket')
+    assert.equal(announced.sent.length, 1)
+    assert.deepEqual(announced.sent[0], { buf: media, port: 60926, address: '192.168.1.9' })
+  })
+
+  it('ignores anything on the local port that is not from this host', () => {
+    const udp = fakeUdpFactory()
+    new MediaRelay(config, { createSocket: udp.create }).start()
+    udp.sockets.find((s) => s.bound === 40021)!.emitMessage(media, '192.168.1.50')
+    assert.equal(udp.sockets.find((s) => s.bound === 40020)!.sent.length, 0)
+  })
+
+  it('reads and drops the controller\'s RTCP on the announced port without answering', () => {
+    const udp = fakeUdpFactory()
+    new MediaRelay(config, { createSocket: udp.create }).start()
+    const announced = udp.sockets.find((s) => s.bound === 40020)!
+    announced.emitMessage(Buffer.from([0x81, 0xc9, 0, 7, 0, 0, 0, 1]))
+    assert.equal(announced.sent.length, 0)
+  })
+
+  it('closes both sockets on stop, idempotently', () => {
+    const udp = fakeUdpFactory()
+    const relay = new MediaRelay(config, { createSocket: udp.create })
+    relay.start()
+    relay.stop()
+    relay.stop()
+    assert.equal(udp.open.length, 0)
+    assert.deepEqual(udp.sockets.map((s) => s.closeCalls), [1, 1])
+  })
+
+  it('reports failure and leaves nothing open when a socket cannot be set up', () => {
+    const log = recordingLog()
+    const udp = fakeUdpFactory()
+    const create = () => {
+      const socket = udp.create()
+      socket.bind = () => {
+        throw new Error('EADDRINUSE')
+      }
+      return socket
+    }
+    assert.equal(new MediaRelay(config, { createSocket: create, log }).start(), false)
+    assert.equal(udp.open.length, 0)
+    assert.ok(log.messages.warn.some((l) => /media relay/.test(l)))
   })
 })

@@ -19,7 +19,7 @@ import type { StreamPlan } from './channel-select.ts'
 import { buildFfmpegArgs } from './ffmpeg-args.ts'
 import type { FfmpegProcess, FfmpegRunner } from './ffmpeg-runner.ts'
 import type { PortAllocator } from './ports.ts'
-import { ReturnPortListener } from './return-ports.ts'
+import { MediaRelay, ReturnPortListener } from './return-ports.ts'
 import { fetchSnapshot } from './snapshot.ts'
 import { TalkbackRelay } from './talkback.ts'
 import type { UdpSocketLike } from './talkback.ts'
@@ -87,6 +87,8 @@ interface LiveSession {
   talkback?: TalkbackRelay
   /** Keeps the announced return ports bound so the controller's RTCP is not bounced with ICMP port unreachable. */
   returnPorts?: ReturnPortListener
+  relay?: MediaRelay
+  relayPort?: number
   transcoding: boolean
   cancelled: boolean
 }
@@ -153,6 +155,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
         void this.#start(request, callback)
         return
       case StreamRequestTypes.STOP:
+        this.#log.info(`${this.#deps.camera().name}: HomeKit stopped the live view`)
         this.#stop(request.sessionID)
         callback()
         return
@@ -187,8 +190,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
       const input = await source.rtspUrl(camera.id, plan.channel.id)
       if (live.cancelled) return callback()
 
-      const args = sessionFfmpegArgs(input, plan, prepared, request)
-
       // What the controller negotiated (no keys): invaluable when a live view spins on a device we cannot see.
       this.#log.info(
         `${camera.name}: HomeKit start request video=${JSON.stringify(request.video)} audio=${JSON.stringify(request.audio)} ` +
@@ -201,11 +202,35 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
       )
       // Open the return ports before media flows. Two-way audio (a camera with a speaker) already owns the audio return port.
       const hasTalkback = camera.hasSpeaker && request.audio.codec === AudioStreamingCodecType.AAC_ELD
-      live.returnPorts = new ReturnPortListener(
-        hasTalkback ? [prepared.videoReturnPort] : [prepared.videoReturnPort, prepared.audioReturnPort],
-        { label: camera.name, log: this.#log, ...(this.#deps.createReturnSocket && { createSocket: this.#deps.createReturnSocket }) },
-      )
+      const socketDeps = {
+        label: camera.name,
+        log: this.#log,
+        ...(this.#deps.createReturnSocket && { createSocket: this.#deps.createReturnSocket }),
+      }
+      // Video leaves from the announced port (see MediaRelay); if the relay cannot be set up, fall back to ffmpeg sending directly.
+      let videoVia: { address: string; port: number } | undefined
+      const listenOn = hasTalkback ? [] : [prepared.audioReturnPort]
+      try {
+        live.relayPort = this.#deps.ports.allocate()
+        const relay = new MediaRelay(
+          {
+            announcedPort: prepared.videoReturnPort,
+            localPort: live.relayPort,
+            destination: { address: prepared.address, port: prepared.videoPort },
+          },
+          socketDeps,
+        )
+        if (relay.start()) {
+          live.relay = relay
+          videoVia = { address: '127.0.0.1', port: live.relayPort }
+        } else listenOn.push(prepared.videoReturnPort)
+      } catch (err) {
+        this.#log.warn(`${camera.name}: media relay unavailable, sending video directly: ${errorMessage(err)}`)
+        listenOn.push(prepared.videoReturnPort)
+      }
+      live.returnPorts = new ReturnPortListener(listenOn, socketDeps)
       live.returnPorts.start()
+      const args = sessionFfmpegArgs(input, plan, prepared, request, videoVia)
       live.process = runner.start(args, {
         onExit: (info) => {
           if (!this.#live.has(request.sessionID)) return // we stopped it
@@ -272,6 +297,8 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
     if (live) {
       this.#live.delete(sessionId)
       live.returnPorts?.stop() // before the ports they hold go back to the pool
+      live.relay?.stop()
+      if (live.relayPort !== undefined) this.#deps.ports.release(live.relayPort)
       live.talkback?.stop() // before the return port it listens on goes back to the pool
       if (live.transcoding) this.#deps.transcodes.release()
     }
@@ -287,14 +314,20 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
   }
 }
 
-function sessionFfmpegArgs(input: string, plan: StreamPlan, prepared: PreparedSession, request: StartStreamRequest): string[] {
+function sessionFfmpegArgs(
+  input: string,
+  plan: StreamPlan,
+  prepared: PreparedSession,
+  request: StartStreamRequest,
+  videoVia?: { address: string; port: number },
+): string[] {
   return buildFfmpegArgs({
     input,
     plan,
     video: {
       target: {
-        address: prepared.address,
-        port: prepared.videoPort,
+        address: videoVia?.address ?? prepared.address,
+        port: videoVia?.port ?? prepared.videoPort,
         // Like the reference pipeline, send the SSRC we announced in the setup answer (iOS picks its own and works either way).
         ssrc: prepared.videoSsrc,
         payloadType: request.video.pt,
