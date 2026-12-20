@@ -260,4 +260,17 @@ describe('buildFfmpegArgs reference-style transcode settings', () => {
   it('flushes every RTP packet', () => {
     assert.equal(args.filter((a) => a === '-flush_packets').length, 2)
   })
+
+  describe('padToRequested', () => {
+    const filter = (padToRequested: boolean): string =>
+      valuesAfter(buildFfmpegArgs({ input: INPUT, plan: transcodePlan, video: { ...video, ...(padToRequested && { padToRequested }) } }), '-filter:v')[0]!
+
+    it('pads the fitted picture to exactly the requested size, centred, when asked', () => {
+      assert.match(filter(true), /force_divisible_by=2,pad=1280:720:\(ow-iw\)\/2:\(oh-ih\)\/2:black/)
+    })
+
+    it('leaves the picture at its natural fitted size by default', () => {
+      assert.ok(!filter(false).includes('pad='))
+    })
+  })
 })

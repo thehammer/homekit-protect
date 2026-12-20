@@ -59,7 +59,7 @@ export interface StreamDelegateDeps {
   ports: PortAllocator
   transcodes: TranscodeBudget
   snapshots: SnapshotCache
-  options?: { maxWidth?: number; forceTranscode?: boolean }
+  options?: { maxWidth?: number; forceTranscode?: boolean; padToRequestedSize?: boolean }
   /** Test seam: the UDP socket two-way audio listens on. */
   createUdpSocket?: () => UdpSocketLike
   /** Socket factory for the RTCP return-port listeners (separate from talkback's so each can be faked independently). */
@@ -230,7 +230,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate {
       }
       live.returnPorts = new ReturnPortListener(listenOn, socketDeps)
       live.returnPorts.start()
-      const args = sessionFfmpegArgs(input, plan, prepared, request, videoVia)
+      const args = sessionFfmpegArgs(input, plan, prepared, request, videoVia, this.#deps.options?.padToRequestedSize === true)
       live.process = runner.start(args, {
         onExit: (info) => {
           if (!this.#live.has(request.sessionID)) return // we stopped it
@@ -320,6 +320,7 @@ function sessionFfmpegArgs(
   prepared: PreparedSession,
   request: StartStreamRequest,
   videoVia?: { address: string; port: number },
+  padToRequestedSize = false,
 ): string[] {
   return buildFfmpegArgs({
     input,
@@ -341,6 +342,7 @@ function sessionFfmpegArgs(
       profile: request.video.profile,
       level: request.video.level,
       inputFps: plan.channel.fps,
+      ...(padToRequestedSize && { padToRequested: true }),
     },
     ...(request.audio.codec === AudioStreamingCodecType.AAC_ELD && {
       audio: {
