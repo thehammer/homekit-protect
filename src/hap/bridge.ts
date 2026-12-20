@@ -154,6 +154,7 @@ export function createProtectBridge(deps: ProtectBridgeDeps): ProtectBridge {
         ...(override?.maxWidth !== undefined && { maxWidth: override.maxWidth }),
         ...(override?.forceTranscode !== undefined && { forceTranscode: override.forceTranscode }),
         ...(override?.padToRequestedSize !== undefined && { padToRequestedSize: override.padToRequestedSize }),
+        ...(override?.mainProfileOnly !== undefined && { mainProfileOnly: override.mainProfileOnly }),
       },
     })
   }

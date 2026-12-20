@@ -50,15 +50,15 @@ export function cameraUuid(mac: string): string {
 }
 
 /** Resolutions follow the camera's own channels (a G4 Doorbell's 1600x1200 is offered); fixed when the accessory is built. */
-function streamingOptions(info: CameraInfo, maxWidth: number | undefined): CameraStreamingOptions {
+function streamingOptions(info: CameraInfo, maxWidth: number | undefined, mainProfileOnly = false): CameraStreamingOptions {
   return {
     supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
     video: {
       codec: {
-        profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
+        profiles: mainProfileOnly ? [H264Profile.MAIN] : [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
         levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
       },
-      resolutions: advertisedResolutions(info, maxWidth === undefined ? {} : { maxWidth }),
+      resolutions: advertisedResolutions(info, { ...(maxWidth !== undefined && { maxWidth }), ...(mainProfileOnly && { wholeMacroblocksOnly: true }) }),
     },
     audio: {
       twoWayAudio: info.hasSpeaker, // the speaker is what makes talkback possible (bootstrap featureFlags.hasSpeaker)
@@ -91,7 +91,7 @@ export class CameraAccessory {
       camera: () => this.#info,
       onUnexpectedStop: (sessionId) => controller?.forceStopStreamingSession(sessionId),
     })
-    const controllerOptions = { delegate: this.delegate, streamingOptions: streamingOptions(info, deps.options?.maxWidth) }
+    const controllerOptions = { delegate: this.delegate, streamingOptions: streamingOptions(info, deps.options?.maxWidth, deps.options?.mainProfileOnly) }
     // A doorbell is a camera with a Doorbell service (the ring) as well; whether it is one is fixed when the accessory is built.
     const doorbellController = info.isDoorbell ? new DoorbellController(controllerOptions) : undefined
     controller = doorbellController ?? new CameraController(controllerOptions)

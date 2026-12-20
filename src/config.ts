@@ -20,6 +20,8 @@ export interface FileConfig {
       forceTranscode?: boolean
       /** Letterbox/pillarbox transcoded live views to exactly the size HomeKit asked for (some Apple TVs reject a different picture size). */
       padToRequestedSize?: boolean
+      /** Advertise only the Main H.264 profile and only sizes whose height is a whole number of macroblocks (an Apple TV asks for the smallest offer and shows no video if it cannot decode it). */
+      mainProfileOnly?: boolean
       motionSwitch?: boolean
       /** Opt-in (writes to Protect): three switches, Always / Detections / Never, for the camera's recording mode. */
       recordingSwitches?: boolean
@@ -95,6 +97,7 @@ const fileSchema = z.object({
         maxWidth: z.number().int().positive().optional(),
         forceTranscode: z.boolean().optional(),
         padToRequestedSize: z.boolean().optional(),
+        mainProfileOnly: z.boolean().optional(),
         motionSwitch: z.boolean().optional(),
         recordingSwitches: z.boolean().optional(),
         statusLightSwitch: z.boolean().optional(),

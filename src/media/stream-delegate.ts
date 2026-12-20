@@ -59,7 +59,7 @@ export interface StreamDelegateDeps {
   ports: PortAllocator
   transcodes: TranscodeBudget
   snapshots: SnapshotCache
-  options?: { maxWidth?: number; forceTranscode?: boolean; padToRequestedSize?: boolean }
+  options?: { maxWidth?: number; forceTranscode?: boolean; padToRequestedSize?: boolean; mainProfileOnly?: boolean }
   /** Test seam: the UDP socket two-way audio listens on. */
   createUdpSocket?: () => UdpSocketLike
   /** Socket factory for the RTCP return-port listeners (separate from talkback's so each can be faked independently). */
