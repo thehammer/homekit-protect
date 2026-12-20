@@ -146,4 +146,11 @@ describe('what a HomeKit controller is told', () => {
     assert.ok(modes.length > 0)
     assert.ok(modes.every(([w]) => w <= 1280))
   })
+
+  it('with wholeMacroblocksOnly, offers no size whose height needs cropping (1080p stays)', () => {
+    const modes = advertisedResolutions(loftG3Instant, { wholeMacroblocksOnly: true })
+    assert.ok(modes.length > 0)
+    for (const [, height] of modes) assert.ok(height % 16 === 0 || height === 1080, `${height} should not be offered`)
+    assert.ok(modes.some(([w, h]) => w === 640 && h === 480), 'a small size is still offered')
+  })
 })
